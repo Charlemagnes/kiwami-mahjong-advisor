@@ -267,6 +267,10 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                                                           (g_last_state.kyoku << 8) |
                                                           g_last_state.honba;
                                 const auto& human = g_last_state.Human();
+                                const bool riichi_bit_only_cleared =
+                                    ((g_last_logged_actions & mj::ActionMask::kRiichi) != 0) &&
+                                    ((human.available_actions & mj::ActionMask::kRiichi) == 0) &&
+                                    ((g_last_logged_actions & ~mj::ActionMask::kRiichi) == human.available_actions);
                                 const bool transient_riichi_clear =
                                     (human.turn_mode == 0) &&
                                     (cur_round_key == g_last_logged_round_key) &&
@@ -275,8 +279,7 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                                     (human.hand.size() == g_last_logged_hand_size) &&
                                     (g_cached_advice.primary_title == g_last_logged_title) &&
                                     (g_cached_advice.recommended_hand_index == g_last_logged_rec_idx) &&
-                                    (g_last_logged_actions == mj::ActionMask::kRiichi) &&
-                                    (human.available_actions == 0) &&
+                                    riichi_bit_only_cleared &&
                                     (g_last_verify.errors.size() == g_last_logged_error_count);
 
                                 if (!transient_riichi_clear) {

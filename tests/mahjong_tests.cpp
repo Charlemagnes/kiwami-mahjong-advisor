@@ -1261,6 +1261,120 @@ void TestToitoiAndRonSettlement() {
     }
 }
 
+void TestEfficiencyToitoiPonAndRiichi() {
+    // 1. South 1 H1 Wall=68 Chiitoitsu-trap regression.
+    {
+        auto st = MakeBaseGameState("159m166788s15p134z");
+        st.round_wind = 1;
+        st.Human().seat_wind = 1;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv.candidates.empty());
+        const int best = adv.candidates.front().tile.tile34;
+        CHECK(best != 24);
+        CHECK(best == 29 || best == 30);
+    }
+
+    // 2. South 1 H1 Wall=52 4-pair tie-breaker regression.
+    {
+        auto st = MakeBaseGameState("14599m126688s115p");
+        st.round_wind = 1;
+        st.Human().seat_wind = 1;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv.candidates.empty());
+        const int best = adv.candidates.front().tile.tile34;
+        EXPECT_EQ(best, 0);
+    }
+
+    // 3. East 1 H0 Wall=2 4th-Pon immediate Toitoi Tenpai.
+    {
+        auto st = MakeBaseGameState("33p14z");
+        st.Human().melds = {MakePonMeld(4), MakePonMeld(18), MakePonMeld(17)};
+        st.Human().riichi_state = 1;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st.last_discard = MakeTile(11);
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Pon);
+        EXPECT_EQ(adv.primary_title, std::string("CALL PON 3p"));
+    }
+
+    // 4. East 1 H0 Wall=13 3rd-Pon Open Toitoi progression.
+    {
+        auto st = MakeBaseGameState("4s3599p14z");
+        st.Human().melds = {MakePonMeld(4), MakePonMeld(18)};
+        st.Human().riichi_state = 1;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st.last_discard = MakeTile(17);
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Pon);
+        EXPECT_EQ(adv.primary_title, std::string("CALL PON 9p"));
+    }
+
+    // 5. Open hand rejected Pon must NOT say "Keep closed".
+    {
+        auto st = MakeBaseGameState("24m67s33p1278p");
+        st.Human().melds = {MakeChiMeld(3)};
+        st.Human().riichi_state = 1;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st.last_discard = MakeTile(11);
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Pass);
+        CHECK(adv.primary_subtitle.find("Keep closed") == std::string::npos);
+    }
+
+    // 6. WinFast Riichi threshold (Dealer 5+ han Damaten + true 4-han Dealer vs Non-Dealer + Non-Dealer 3-han).
+    {
+        // Dealer 5+ han (closed Mangan/Haneman: Ittsu + Iipeikou + Pinfu + Red 5p + Dora 1p) stays Damaten
+        auto st_mangan = MakeBaseGameState("11m112344056678p");
+        st_mangan.dora_indicators = {MakeTile(17)};
+        st_mangan.dealer_seat = 0;
+        st_mangan.human_seat = 0;
+        st_mangan.Human().available_actions = mj::ActionMask::kRiichi;
+        const auto adv_mangan = mj::EvaluateGameState(st_mangan, mj::ObjectiveMode::WinFast, NoGoals());
+        EXPECT_EQ(adv_mangan.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv_mangan.candidates.empty());
+        EXPECT_EQ(adv_mangan.candidates.front().tile.tile34, 9);
+
+        // True 4-han good-wait hand (2m, 5m, 7p dora + Pinfu = exact 4 han, 8 live waits)
+        auto st4 = MakeBaseGameState("123m456m789p23s44z9p");
+        st4.dora_indicators = {MakeTile(0), MakeTile(3), MakeTile(14)};
+        st4.dealer_seat = 0;
+        st4.human_seat = 0;
+        st4.Human().available_actions = mj::ActionMask::kRiichi;
+        const auto adv_dealer4 = mj::EvaluateGameState(st4, mj::ObjectiveMode::WinFast, NoGoals());
+        EXPECT_EQ(adv_dealer4.primary_action, mj::ActionKind::RiichiDiscard);
+        EXPECT_EQ(adv_dealer4.recommended_hand_index, 13);
+
+        // Same 4-han hand as Non-Dealer stays Damaten
+        st4.dealer_seat = 1;
+        st4.players[0].seat_wind = 1;
+        st4.players[1].seat_wind = 0;
+        const auto adv_nondealer4 = mj::EvaluateGameState(st4, mj::ObjectiveMode::WinFast, NoGoals());
+        EXPECT_EQ(adv_nondealer4.primary_action, mj::ActionKind::Discard);
+        EXPECT_EQ(adv_nondealer4.recommended_hand_index, 13);
+
+        // Non-Dealer 3-han good-wait hand (2m, 5m dora + Pinfu = exact 3 han, 8 live waits)
+        auto st3 = MakeBaseGameState("123m456m789p23s44z9p");
+        st3.dealer_seat = 1;
+        st3.players[0].seat_wind = 1;
+        st3.players[1].seat_wind = 0;
+        st3.dora_indicators = {MakeTile(0), MakeTile(3)};
+        st3.Human().available_actions = mj::ActionMask::kRiichi;
+        const auto adv3 = mj::EvaluateGameState(st3, mj::ObjectiveMode::WinFast, NoGoals());
+        EXPECT_EQ(adv3.primary_action, mj::ActionKind::RiichiDiscard);
+        EXPECT_EQ(adv3.recommended_hand_index, 13);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1277,6 +1391,7 @@ int main() {
     TestLiveVerifierImprovements();
     TestPonKanDefenseAndMatchOver();
     TestToitoiAndRonSettlement();
+    TestEfficiencyToitoiPonAndRiichi();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "
