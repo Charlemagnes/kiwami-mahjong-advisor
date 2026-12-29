@@ -977,6 +977,215 @@ void TestLiveVerifierImprovements() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 12. Pon / Kan / Defense / Match-over tests
+// ---------------------------------------------------------------------------
+void TestPonKanDefenseAndMatchOver() {
+    // 1. Pon bitmask 0x04 (kPass | kPon, East 2 Rd Pon regression).
+    {
+        EXPECT_EQ(mj::ActionMask::kPon, 0x04u);
+        EXPECT_EQ(mj::ActionMask::kKan, 0x08u);
+
+        auto st = MakeBaseGameState("2367m23479p45s77z");
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st.last_discard = MakeTile(33); // Rd
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Pon);
+        EXPECT_EQ(adv.primary_title, std::string("CALL PON Rd"));
+        bool found_pon_rec = false;
+        for (const auto& opt : adv.call_options) {
+            if (opt.action_mask == mj::ActionMask::kPon && opt.recommended) {
+                found_pon_rec = true;
+            }
+        }
+        CHECK(found_pon_rec);
+    }
+
+    // 2. Daiminkan bitmask 0x08 (kPass | kKan) and combined kPass | kPon | kKan.
+    {
+        auto st = MakeBaseGameState("2367m23479p4s777z");
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kKan;
+        st.last_discard = MakeTile(33); // Rd
+        const auto adv_kan = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_kan.valid);
+        EXPECT_EQ(adv_kan.primary_action, mj::ActionKind::Pass);
+        bool found_kan_label = false;
+        bool found_pon = false;
+        for (const auto& opt : adv_kan.call_options) {
+            if (opt.action_mask == mj::ActionMask::kKan && opt.label == std::string("CALL KAN Rd")) {
+                found_kan_label = true;
+            }
+            if (opt.action_mask == mj::ActionMask::kPon) {
+                found_pon = true;
+            }
+        }
+        CHECK(found_kan_label);
+        CHECK(!found_pon);
+
+        st.Human().available_actions =
+            mj::ActionMask::kPass | mj::ActionMask::kPon | mj::ActionMask::kKan;
+        const auto adv_both = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_both.valid);
+        EXPECT_EQ(adv_both.primary_action, mj::ActionKind::Pon);
+        EXPECT_EQ(adv_both.primary_title, std::string("CALL PON Rd"));
+    }
+
+    // 3. Self Kan bitmask 0x08 (turn_mode = 0, kKan) + Riichi suppression.
+    {
+        auto st = MakeBaseGameState("236m23479p45s7777z");
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = mj::ActionMask::kKan;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        bool found_self_ankan = false;
+        for (const auto& opt : adv.call_options) {
+            if (opt.action_mask == mj::ActionMask::kKan &&
+                opt.label == std::string("SELF ANKAN Rd")) {
+                found_self_ankan = true;
+            }
+        }
+        CHECK(found_self_ankan);
+
+        st.players[1].riichi_state = 4;
+        const auto adv_riichi = mj::EvaluateGameState(st, mj::ObjectiveMode::Mangan, NoGoals());
+        CHECK(adv_riichi.valid);
+        bool found_self_ankan_suppressed = false;
+        for (const auto& opt : adv_riichi.call_options) {
+            if (opt.action_mask == mj::ActionMask::kKan &&
+                opt.label == std::string("SELF ANKAN Rd")) {
+                found_self_ankan_suppressed = !opt.recommended;
+            }
+        }
+        CHECK(found_self_ankan_suppressed);
+    }
+
+    // 4. No cheap opens into opponent Riichi (Chi & Pon), while allowing immediate Tenpai Yakuhai Pon.
+    {
+        // Chi
+        auto st_chi = MakeBaseGameState("23568m46p234678s");
+        st_chi.Human().turn_mode = 1;
+        st_chi.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kChi;
+        st_chi.last_discard = MakeTile(13); // 5p
+        st_chi.wall_remaining = 27;
+
+        const auto adv_no_riichi =
+            mj::EvaluateGameState(st_chi, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_no_riichi.valid);
+        EXPECT_EQ(adv_no_riichi.primary_action, mj::ActionKind::Chi);
+
+        st_chi.players[3].riichi_state = 4;
+        const auto adv_vs_riichi =
+            mj::EvaluateGameState(st_chi, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_vs_riichi.valid);
+        EXPECT_EQ(adv_vs_riichi.primary_action, mj::ActionKind::Pass);
+
+        // Pon non-tenpai vs Riichi
+        auto st_pon_nt = MakeBaseGameState("2479m248p1368s77z");
+        st_pon_nt.Human().turn_mode = 1;
+        st_pon_nt.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st_pon_nt.last_discard = MakeTile(33); // Rd
+        st_pon_nt.players[2].riichi_state = 4;
+        const auto adv_pon_nt =
+            mj::EvaluateGameState(st_pon_nt, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_pon_nt.valid);
+        EXPECT_EQ(adv_pon_nt.primary_action, mj::ActionKind::Pass);
+
+        // Pon immediate-tenpai Yakuhai vs Riichi
+        auto st_pon_tp = MakeBaseGameState("234m567p23s889p77z");
+        st_pon_tp.Human().turn_mode = 1;
+        st_pon_tp.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        st_pon_tp.last_discard = MakeTile(33); // Rd
+        st_pon_tp.players[2].riichi_state = 4;
+        const auto adv_pon_tp =
+            mj::EvaluateGameState(st_pon_tp, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_pon_tp.valid);
+        EXPECT_EQ(adv_pon_tp.primary_action, mj::ActionKind::Pon);
+    }
+
+    // 5. Betaori Full Fold vs Opponent Riichi.
+    {
+        // Closed 2-shanten hand
+        auto st_closed = MakeBaseGameState("123m56p23s79s13m8p99p");
+        st_closed.wall_remaining = 25;
+        st_closed.players[2].riichi_state = 4;
+        st_closed.players[2].discards = {MakeTile(1)}; // 2m Genbutsu
+        const auto adv_closed =
+            mj::EvaluateGameState(st_closed, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_closed.valid);
+        EXPECT_EQ(adv_closed.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv_closed.candidates.empty());
+        EXPECT_EQ(adv_closed.candidates.front().tile.tile34, 1);
+        CHECK(adv_closed.candidates.front().safety.genbutsu_all);
+        EXPECT_EQ(adv_closed.primary_title, std::string("DISCARD 2m"));
+        CHECK(adv_closed.primary_subtitle.find("Fold vs Riichi") != std::string::npos);
+
+        // Open 2-shanten hand
+        auto st_open = MakeBaseGameState("2368m179p26s3m1z");
+        st_open.Human().melds.push_back(MakeChiMeld(12)); // 456p
+        st_open.Human().riichi_state = 1;
+        st_open.wall_remaining = 25;
+        st_open.players[2].riichi_state = 4;
+        st_open.players[2].discards = {MakeTile(2)}; // 3m Genbutsu
+        const auto adv_open =
+            mj::EvaluateGameState(st_open, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_open.valid);
+        EXPECT_EQ(adv_open.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv_open.candidates.empty());
+        EXPECT_EQ(adv_open.candidates.front().tile.tile34, 2);
+        CHECK(adv_open.candidates.front().safety.genbutsu_all);
+
+        // Late cheap 1-shanten hand
+        auto st_late = MakeBaseGameState("123m456p23s78s99p4p5m");
+        st_late.wall_remaining = 14;
+        st_late.players[2].riichi_state = 4;
+        st_late.players[2].discards = {MakeTile(17)}; // 9p Genbutsu
+        const auto adv_late =
+            mj::EvaluateGameState(st_late, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_late.valid);
+        EXPECT_EQ(adv_late.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv_late.candidates.empty());
+        EXPECT_EQ(adv_late.candidates.front().tile.tile34, 17);
+        CHECK(adv_late.candidates.front().safety.genbutsu_all);
+    }
+
+    // 6. Push Tenpai vs Opponent Riichi (must NOT fold good-wait Tenpai).
+    {
+        auto st = MakeBaseGameState("123m456m789p23s44z9p");
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+        st.players[1].riichi_state = 4;
+        st.players[1].discards = {MakeTile(0)}; // 1m Genbutsu
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::RiichiDiscard);
+        EXPECT_EQ(adv.recommended_hand_index, 13);
+    }
+
+    // 7. Match-over (act = 0x0100, turn_mode = 2).
+    {
+        auto st = MakeValid4PlayerLiveState();
+        st.Human().turn_mode = 2;
+        st.Human().available_actions = mj::ActionMask::kMatchEnd;
+        st.players[0].score = 23000;
+        st.players[1].score = 25000;
+        st.players[2].score = 25000;
+        st.players[3].score = 25000;
+        st.riichi_sticks = 0;
+
+        CHECK(st.IsMatchOver());
+        CHECK(!st.IsRoundOver());
+        CHECK(st.IsRoundOrMatchOver());
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        const auto report = mj::VerifyLiveState(st, adv);
+        EXPECT_EQ(adv.primary_title, std::string("MATCH OVER"));
+        CHECK(report.ok);
+        CHECK(report.errors.empty());
+        CHECK(report.warnings.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -991,6 +1200,7 @@ int main() {
     TestRiichiStateAndDeclaring();
     TestOpenHandZeroYakuPrevention();
     TestLiveVerifierImprovements();
+    TestPonKanDefenseAndMatchOver();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "

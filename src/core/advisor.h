@@ -45,7 +45,7 @@ struct DiscardCandidate {
 };
 
 struct CallAdvice {
-    uint32_t action_mask = ActionMask::kPass; // kPass, kChi, kPonOrKan, kDaiminkan, kRon, kTsumo, kNineTerm
+    uint32_t action_mask = ActionMask::kPass; // kPass, kChi, kPon, kKan, kRon, kTsumo, kNineTerm
     std::string label;                        // e.g. "CALL CHI 4s-5s-6s", "CALL RON!", "PASS"
     std::vector<int> consume_hand_tiles34;    // tiles from own hand used for Chi/Pon/Kan
     bool recommended = false;

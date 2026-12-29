@@ -676,6 +676,14 @@ AdviceResult EvaluateGameState(const GameState& state,
         return result;
     }
 
+    if (state.IsMatchOver()) {
+        result.valid = true;
+        result.primary_action = ActionKind::Wait;
+        result.primary_title = "MATCH OVER";
+        result.primary_subtitle = "Waiting for next match...";
+        return result;
+    }
+
     if (state.Human().hand.empty()) {
         result.valid = false;
         return result;
@@ -709,6 +717,21 @@ AdviceResult EvaluateGameState(const GameState& state,
             break;
         }
     }
+
+    int max_opp_score = -2147483647;
+    bool found_opp = false;
+    for (int seat = 0; seat < 4; ++seat) {
+        if (seat != state.human_seat) {
+            max_opp_score = std::max(max_opp_score, state.players[seat].score);
+            found_opp = true;
+        }
+    }
+    if (!found_opp) {
+        max_opp_score = human.score;
+    }
+    const bool trailing_in_kyoku4 = (state.kyoku == 3 && human.score < max_opp_score);
+    const bool big_lead = (human.score >= max_opp_score + 8000);
+    const bool is_dealer = (state.human_seat == state.dealer_seat);
 
     switch (result.effective_goal) {
         case ObjectiveMode::FullStraight:
@@ -941,7 +964,20 @@ AdviceResult EvaluateGameState(const GameState& state,
                                              m.honitsu_after < best_honitsu.second;
                     const bool open_yaku_path =
                         have_open_yaku || tanyao_chi || ittsu_chi || honitsu_chi;
-                    if (open_yaku_path && m.shanten_after <= 1 &&
+                    if (result.any_riichi_opponent) {
+                        if (m.shanten_after >= 1) {
+                            chi.recommended = false;
+                            chi.reason = "Opponent Riichi — don't open non-tenpai";
+                        } else if (open_yaku_path && !min_han_blocks_single_yaku &&
+                                   (chi_dora >= 2 || trailing_in_kyoku4 ||
+                                    (have_open_yaku && chi_dora >= 1))) {
+                            chi.recommended = true;
+                            chi.reason = "Tenpai Chi vs Riichi";
+                        } else {
+                            chi.recommended = false;
+                            chi.reason = "Opponent Riichi — cheap open tenpai too risky";
+                        }
+                    } else if (open_yaku_path && m.shanten_after <= 1 &&
                         m.shanten_after < result.current_shanten.overall &&
                         !min_han_blocks_single_yaku) {
                         chi.recommended = true;
@@ -957,12 +993,19 @@ AdviceResult EvaluateGameState(const GameState& state,
                         chi.reason = "Keep closed / low speed gain";
                     }
                 }
+                if ((scoring_goal == ObjectiveMode::Mangan ||
+                     scoring_goal == ObjectiveMode::Haneman ||
+                     scoring_goal == ObjectiveMode::FullStraight) &&
+                    result.any_riichi_opponent && m.shanten_after >= 2) {
+                    chi.recommended = false;
+                    chi.reason = "Opponent Riichi — too slow to open";
+                }
                 result.call_options.push_back(std::move(chi));
             }
         }
 
         // 3. PON
-        if ((human.available_actions & ActionMask::kPonOrKan) != 0 &&
+        if ((human.available_actions & ActionMask::kPon) != 0 &&
             IsValidTile34(disc_t34) && counts[disc_t34] >= 2) {
             auto after_counts = counts;
             after_counts[disc_t34] -= 2;
@@ -989,7 +1032,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                 (state.min_han >= 2 && !is_yakuhai && !have_open_yaku);
 
             CallAdvice pon;
-            pon.action_mask = ActionMask::kPonOrKan;
+            pon.action_mask = ActionMask::kPon;
             pon.consume_hand_tiles34 = {disc_t34, disc_t34};
             pon.label = std::string("CALL PON ") + Tile34ToShortName(disc_t34);
             pon.shanten_after = m.shanten_after;
@@ -1057,7 +1100,24 @@ AdviceResult EvaluateGameState(const GameState& state,
                 const bool tanyao_pon = state.kuitan_enabled && IsSimple(disc_t34) &&
                                         m.tanyao_shanten_after <= 1 &&
                                         m.tanyao_shanten_after < result.current_shanten.overall;
-                if (is_yakuhai && !min_han_blocks) {
+                if (result.any_riichi_opponent) {
+                    const bool has_pon_yaku =
+                        (is_yakuhai && !min_han_blocks) ||
+                        (have_open_yaku && m.shanten_after < result.current_shanten.overall) ||
+                        (tanyao_pon && !min_han_blocks);
+                    if (m.shanten_after == 0 && has_pon_yaku &&
+                        (is_yakuhai || pon_dora >= 1 || trailing_in_kyoku4)) {
+                        pon.recommended = true;
+                        pon.reason = "Tenpai Pon vs Riichi";
+                    } else if (m.shanten_after == 1 && is_yakuhai && !min_han_blocks &&
+                               (pon_dora >= 2 || trailing_in_kyoku4)) {
+                        pon.recommended = true;
+                        pon.reason = "High-value Yakuhai Pon vs Riichi";
+                    } else {
+                        pon.recommended = false;
+                        pon.reason = "Opponent Riichi — keep hand closed to defend";
+                    }
+                } else if (is_yakuhai && !min_han_blocks) {
                     pon.recommended = true;
                     pon.reason = "Locks Yakuhai (+1 han)";
                 } else if (have_open_yaku && m.shanten_after < result.current_shanten.overall) {
@@ -1071,19 +1131,30 @@ AdviceResult EvaluateGameState(const GameState& state,
                     pon.reason = is_yakuhai ? "2-han min — watch yaku" : "Keep closed for Riichi";
                 }
             }
+            if ((scoring_goal == ObjectiveMode::Mangan ||
+                 scoring_goal == ObjectiveMode::Haneman ||
+                 scoring_goal == ObjectiveMode::FullStraight) &&
+                result.any_riichi_opponent && m.shanten_after >= 2) {
+                pon.recommended = false;
+                pon.reason = "Opponent Riichi — too slow to open";
+            }
             result.call_options.push_back(std::move(pon));
         }
 
         // 4. DAIMINKAN
-        if ((human.available_actions & ActionMask::kDaiminkan) != 0 && IsValidTile34(disc_t34)) {
+        if ((human.available_actions & ActionMask::kKan) != 0 &&
+            IsValidTile34(disc_t34) && counts[disc_t34] >= 3) {
             CallAdvice kan;
-            kan.action_mask = ActionMask::kDaiminkan;
+            kan.action_mask = ActionMask::kKan;
             kan.consume_hand_tiles34 = {disc_t34, disc_t34, disc_t34};
             kan.label = std::string("CALL KAN ") + Tile34ToShortName(disc_t34);
             const bool need_extra_dora =
                 (scoring_goal == ObjectiveMode::Mangan && dora_in_hand < 3) ||
                 (scoring_goal == ObjectiveMode::Haneman && dora_in_hand < 4);
-            if (!human.IsClosed() && need_extra_dora && CountMeldSuits(human.melds) <= 1) {
+            if (result.any_riichi_opponent) {
+                kan.recommended = false;
+                kan.reason = "Pass Kan vs Riichi — avoid gifting dora";
+            } else if (!human.IsClosed() && need_extra_dora && CountMeldSuits(human.melds) <= 1) {
                 kan.recommended = true;
                 kan.reason = "Open & chasing value — flip extra dora";
             } else {
@@ -1135,9 +1206,9 @@ AdviceResult EvaluateGameState(const GameState& state,
                 result.primary_action = ActionKind::Ron;
             } else if (best_opt.action_mask == ActionMask::kChi) {
                 result.primary_action = ActionKind::Chi;
-            } else if (best_opt.action_mask == ActionMask::kPonOrKan) {
+            } else if (best_opt.action_mask == ActionMask::kPon) {
                 result.primary_action = ActionKind::Pon;
-            } else if (best_opt.action_mask == ActionMask::kDaiminkan) {
+            } else if (best_opt.action_mask == ActionMask::kKan) {
                 result.primary_action = ActionKind::Kan;
             } else {
                 result.primary_action = ActionKind::Pass;
@@ -1271,7 +1342,18 @@ AdviceResult EvaluateGameState(const GameState& state,
         const int target_ittsu_suit = result.best_ittsu.suit;
         const bool is_13_after_discard = (CountTotalTiles(counts) - 1 == 13 - 3 * open_melds);
 
+        struct CandidateMeta {
+            std::array<int, kNumTileTypes> after_counts{};
+            int ittsu_ukeire = 0;
+            int disc_red = 0;
+            bool dropped_needed = false;
+        };
+
         result.candidates.reserve(candidate_indices.size());
+        std::vector<CandidateMeta> cand_meta;
+        cand_meta.reserve(candidate_indices.size());
+
+        // Stage A: compute per-candidate shape, tenpai, and safety metrics
         for (int idx : candidate_indices) {
             const TileInstance& disc_tile = human.hand[static_cast<size_t>(idx)];
             const int t34 = disc_tile.tile34;
@@ -1281,17 +1363,18 @@ AdviceResult EvaluateGameState(const GameState& state,
             cand.hand_index = idx;
             cand.tile = disc_tile;
 
-            auto after_counts = counts;
-            --after_counts[t34];
+            CandidateMeta meta;
+            meta.after_counts = counts;
+            --meta.after_counts[t34];
 
             const int disc_upper = dora_table[t34];
-            const int disc_red = (state.red_dora_enabled && disc_tile.is_red5) ? 1 : 0;
+            meta.disc_red = (state.red_dora_enabled && disc_tile.is_red5) ? 1 : 0;
             const int upper_kept = upper_dora_in_hand - disc_upper;
-            const int red_kept = red5_in_hand - disc_red;
+            const int red_kept = red5_in_hand - meta.disc_red;
             cand.dora_kept = upper_kept + red_kept;
 
-            cand.shanten = CalcShanten(after_counts, open_melds);
-            const UkeireResult uk = CalcUkeire(after_counts, open_melds, remaining_live);
+            cand.shanten = CalcShanten(meta.after_counts, open_melds);
+            const UkeireResult uk = CalcUkeire(meta.after_counts, open_melds, remaining_live);
             cand.ukeire_count = uk.total_count;
 
             std::vector<UkeireTile> sorted_uk = uk.tiles;
@@ -1311,7 +1394,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                 double weighted_waits = 0.0;
                 for (const auto& u : uk.tiles) {
                     if (u.remaining <= 0 || !IsValidTile34(u.tile34)) continue;
-                    auto draw_counts = after_counts;
+                    auto draw_counts = meta.after_counts;
                     ++draw_counts[u.tile34];
                     auto draw_live = remaining_live;
                     if (draw_live[u.tile34] > 0) --draw_live[u.tile34];
@@ -1331,15 +1414,23 @@ AdviceResult EvaluateGameState(const GameState& state,
                 cand.expected_next_waits = weighted_waits / static_cast<double>(uk.total_count);
             }
 
-            cand.best_ittsu = FindBestIttsu(after_counts, human.melds, visible);
-            int ittsu_ukeire = 0;
+            cand.best_ittsu = FindBestIttsu(meta.after_counts, human.melds, visible);
             if (!cand.best_ittsu.dead_suit && cand.best_ittsu.suit >= 0) {
-                ittsu_ukeire = CalcIttsuUkeire(
-                    after_counts, human.melds, cand.best_ittsu.suit, visible, remaining_live).total_count;
+                meta.ittsu_ukeire = CalcIttsuUkeire(
+                    meta.after_counts, human.melds, cand.best_ittsu.suit, visible, remaining_live).total_count;
+            }
+            if (!result.best_ittsu.dead_suit && target_ittsu_suit >= 0 &&
+                IsSuitTile(t34) && TileSuit(t34) == target_ittsu_suit) {
+                const int r = TileNumber(t34);
+                const bool seg_melded =
+                    (result.best_ittsu.open_segments_mask & (1u << (r / 3))) != 0;
+                if (!seg_melded && meta.after_counts[t34] == 0) {
+                    meta.dropped_needed = true;
+                }
             }
 
-            cand.best_honitsu_shanten = FindBestFlush(after_counts, human.melds, false).second;
-            cand.best_chinitsu_shanten = FindBestFlush(after_counts, human.melds, true).second;
+            cand.best_honitsu_shanten = FindBestFlush(meta.after_counts, human.melds, false).second;
+            cand.best_chinitsu_shanten = FindBestFlush(meta.after_counts, human.melds, true).second;
             cand.safety = EvaluateSafety(t34, state);
 
             // Tenpai evaluation
@@ -1349,7 +1440,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                 auto tenpai_discards = human.discards;
                 tenpai_discards.push_back(disc_tile);
                 cand.tenpai = AnalyzeTenpai(
-                    after_counts, human.melds, base_ctx, dora_table,
+                    meta.after_counts, human.melds, base_ctx, dora_table,
                     red_kept, remaining_live, tenpai_discards);
 
                 if (can_ever_riichi && !cand.tenpai.is_furiten && cand.tenpai.total_live_waits > 0) {
@@ -1380,6 +1471,93 @@ AdviceResult EvaluateGameState(const GameState& state,
                 }
             }
 
+            result.candidates.push_back(std::move(cand));
+            cand_meta.push_back(std::move(meta));
+        }
+
+        // Stage B: summary metrics across candidates & Betaori push-fold decision
+        int min_post_shanten = kImpossibleShanten;
+        int min_post_ittsu_shanten = kImpossibleShanten;
+        bool has_pushable_tenpai = false;
+        int best_tenpai_waits = 0;
+        int max_tenpai_discard_safety = 0;
+        int max_safety_score = 0;
+
+        for (const auto& c : result.candidates) {
+            if (c.shanten.overall < min_post_shanten) {
+                min_post_shanten = c.shanten.overall;
+            }
+            if (!c.best_ittsu.dead_suit && c.best_ittsu.shanten < min_post_ittsu_shanten) {
+                min_post_ittsu_shanten = c.best_ittsu.shanten;
+            }
+            if (c.safety.score > max_safety_score) {
+                max_safety_score = c.safety.score;
+            }
+            const bool pushable =
+                (c.shanten.overall == 0 && c.tenpai.total_live_waits > 0 &&
+                 (!is_open_hand || CountValidYakuLiveWaits(c.tenpai, state.min_han) > 0));
+            if (pushable) {
+                has_pushable_tenpai = true;
+                if (c.tenpai.total_live_waits > best_tenpai_waits) {
+                    best_tenpai_waits = c.tenpai.total_live_waits;
+                }
+                if (c.safety.score > max_tenpai_discard_safety) {
+                    max_tenpai_discard_safety = c.safety.score;
+                }
+            }
+        }
+
+        bool should_betaori = false;
+        if (result.any_riichi_opponent && !human.IsRiichi() && !human.IsDeclaringRiichi() &&
+            !has_tsumo && !result.candidates.empty()) {
+            if (scoring_goal == ObjectiveMode::WinFast ||
+                scoring_goal == ObjectiveMode::RiichiIppatsu) {
+                if (min_post_shanten >= 2) {
+                    should_betaori = !(dora_in_hand >= 4 && state.wall_remaining > 30);
+                } else if (min_post_shanten == 1) {
+                    should_betaori =
+                        (state.wall_remaining <= 22 && dora_in_hand <= 1 && !trailing_in_kyoku4) ||
+                        (state.wall_remaining <= 12 && dora_in_hand <= 2 && !trailing_in_kyoku4) ||
+                        (big_lead && dora_in_hand <= 1 && state.wall_remaining <= 35);
+                } else if (min_post_shanten == 0) {
+                    if (!has_pushable_tenpai) {
+                        should_betaori = true;
+                    } else if (best_tenpai_waits <= 3 && dora_in_hand == 0 &&
+                               !is_dealer && !trailing_in_kyoku4 &&
+                               max_tenpai_discard_safety <= 28 && max_safety_score >= 100) {
+                        should_betaori = true;
+                    }
+                }
+            } else if (scoring_goal == ObjectiveMode::FullStraight) {
+                should_betaori =
+                    (min_post_shanten >= 3 ||
+                     (min_post_ittsu_shanten >= 3 && state.wall_remaining <= 24));
+            } else {
+                // Mangan or Haneman
+                should_betaori =
+                    ((min_post_shanten >= 3 && dora_in_hand < 3) ||
+                     (min_post_shanten >= 2 && state.wall_remaining <= 16 && dora_in_hand < 2));
+            }
+        }
+
+        // Stage C: assign utility_score and reason to each candidate
+        for (size_t ci = 0; ci < result.candidates.size(); ++ci) {
+            DiscardCandidate& cand = result.candidates[ci];
+            const CandidateMeta& meta = cand_meta[ci];
+
+            if (should_betaori) {
+                cand.recommend_riichi = false;
+                double score = static_cast<double>(cand.safety.score) * 1000.0
+                             - static_cast<double>(cand.shanten.overall) * 50.0
+                             + static_cast<double>(cand.ukeire_count) * 2.0
+                             + static_cast<double>(cand.dora_kept) * 10.0;
+                if (meta.disc_red > 0) score -= 2.0;
+                cand.utility_score = score;
+                cand.reason = "Fold vs Riichi | " + cand.safety.reason +
+                              " (" + std::to_string(cand.shanten.overall) + "-sh)";
+                continue;
+            }
+
             // Utility score per effective goal
             double score = 0.0;
             if (scoring_goal == ObjectiveMode::WinFast) {
@@ -1391,9 +1569,19 @@ AdviceResult EvaluateGameState(const GameState& state,
                     if (cand.tenpai.is_furiten) score -= 250.0;
                     if (cand.tenpai.has_yaku_without_riichi) score += 150.0;
                 }
-                score += (result.any_riichi_opponent && cand.shanten.overall >= 2)
-                             ? cand.safety.score * 6.0
-                             : cand.safety.score * 0.5;
+                if (result.any_riichi_opponent) {
+                    if (cand.shanten.overall >= 2) {
+                        score += cand.safety.score * 6.0;
+                    } else if (cand.shanten.overall == 1) {
+                        score += cand.safety.score * 4.0;
+                    } else if (cand.shanten.overall == 0) {
+                        score += cand.safety.score * 2.5;
+                    } else {
+                        score += cand.safety.score * 0.5;
+                    }
+                } else {
+                    score += cand.safety.score * 0.5;
+                }
             } else if (scoring_goal == ObjectiveMode::RiichiIppatsu) {
                 score = -cand.shanten.overall * 10000.0
                         + cand.ukeire_count * 90.0
@@ -1404,26 +1592,26 @@ AdviceResult EvaluateGameState(const GameState& state,
                     if (cand.tenpai.is_furiten) score -= 400.0;
                     if (cand.recommend_riichi) score += 300.0;
                 }
-                score += (result.any_riichi_opponent && cand.shanten.overall >= 2)
-                             ? cand.safety.score * 5.0
-                             : cand.safety.score * 0.5;
-            } else if (scoring_goal == ObjectiveMode::FullStraight) {
-                bool dropped_needed = false;
-                if (!result.best_ittsu.dead_suit && target_ittsu_suit >= 0 &&
-                    IsSuitTile(t34) && TileSuit(t34) == target_ittsu_suit) {
-                    const int r = TileNumber(t34);
-                    const bool seg_melded =
-                        (result.best_ittsu.open_segments_mask & (1u << (r / 3))) != 0;
-                    if (!seg_melded && after_counts[t34] == 0) {
-                        dropped_needed = true;
+                if (result.any_riichi_opponent) {
+                    if (cand.shanten.overall >= 2) {
+                        score += cand.safety.score * 5.0;
+                    } else if (cand.shanten.overall == 1) {
+                        score += cand.safety.score * 4.0;
+                    } else if (cand.shanten.overall == 0) {
+                        score += cand.safety.score * 2.5;
+                    } else {
+                        score += cand.safety.score * 0.5;
                     }
+                } else {
+                    score += cand.safety.score * 0.5;
                 }
+            } else if (scoring_goal == ObjectiveMode::FullStraight) {
                 score = -cand.best_ittsu.shanten * 10000.0
-                        + ittsu_ukeire * 120.0
+                        + meta.ittsu_ukeire * 120.0
                         - cand.shanten.overall * 500.0
                         + cand.ukeire_count * 15.0
                         + cand.dora_kept * 15.0;
-                if (dropped_needed) score -= 3000.0;
+                if (meta.dropped_needed) score -= 3000.0;
                 if (cand.best_ittsu.dead_suit) score -= 50000.0;
                 if (cand.shanten.overall == 0 && cand.tenpai.has_ittsu_wait) score += 4000.0;
                 score += (result.any_riichi_opponent && cand.best_ittsu.shanten >= 3)
@@ -1496,32 +1684,31 @@ AdviceResult EvaluateGameState(const GameState& state,
                     }
                 } else if (!open_has_locked_yaku) {
                     const bool other_open_yaku =
-                        HasYakuhaiPotential(after_counts, human.melds, human.seat_wind, state.round_wind, remaining_live) ||
+                        HasYakuhaiPotential(meta.after_counts, human.melds, human.seat_wind, state.round_wind, remaining_live) ||
                         (!cand.best_ittsu.dead_suit && cand.best_ittsu.shanten <= 2) ||
                         cand.best_honitsu_shanten <= 2 ||
                         cand.best_chinitsu_shanten <= 2 ||
-                        CountTriplets(after_counts, human.melds) >= 2;
+                        CountTriplets(meta.after_counts, human.melds) >= 2;
                     if (state.kuitan_enabled && all_melds_simple && !other_open_yaku) {
-                        const int non_simples = CountNonSimpleTiles(after_counts);
+                        const int non_simples = CountNonSimpleTiles(meta.after_counts);
                         if (non_simples == 0) {
                             score += 1500.0;
                         } else {
                             score -= 2500.0 * static_cast<double>(non_simples);
                         }
                     } else if (!other_open_yaku &&
-                               !(state.kuitan_enabled && CanBeTanyao(after_counts, human.melds))) {
+                               !(state.kuitan_enabled && CanBeTanyao(meta.after_counts, human.melds))) {
                         score -= 15000.0;
                     }
                 }
             }
 
-            if (disc_red > 0) score -= 2.0; // extra guard against throwing red 5
+            if (meta.disc_red > 0) score -= 2.0; // extra guard against throwing red 5
             cand.utility_score = score;
             cand.reason = BuildDiscardReason(
-                scoring_goal, cand, ittsu_ukeire,
+                scoring_goal, cand, meta.ittsu_ukeire,
                 result.any_riichi_opponent, ittsu_dead_fallback,
                 is_open_hand, state.min_han);
-            result.candidates.push_back(std::move(cand));
         }
 
         std::sort(result.candidates.begin(), result.candidates.end(),
@@ -1536,7 +1723,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                   });
 
         // Optional self-turn actions: Self Kan (Ankan/Kakan)
-        if ((human.available_actions & ActionMask::kPonOrKan) != 0) {
+        if ((human.available_actions & ActionMask::kKan) != 0) {
             int kan_tile = -1;
             bool is_kakan = false;
             for (int t = 0; t < kNumTileTypes; ++t) {
@@ -1556,7 +1743,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                 }
             }
             CallAdvice kan_opt;
-            kan_opt.action_mask = ActionMask::kPonOrKan;
+            kan_opt.action_mask = ActionMask::kKan;
             kan_opt.label = is_kakan ? "SELF KAKAN" : "SELF ANKAN";
             if (kan_tile >= 0) {
                 kan_opt.label += std::string(" ") + Tile34ToShortName(kan_tile);
@@ -1565,14 +1752,19 @@ AdviceResult EvaluateGameState(const GameState& state,
             const bool chase_dora =
                 (scoring_goal == ObjectiveMode::Mangan && dora_in_hand < 3) ||
                 (scoring_goal == ObjectiveMode::Haneman && dora_in_hand < 4);
-            if (!is_kakan && chase_dora && result.current_shanten.overall <= 1) {
+            if (!is_kakan && chase_dora && result.current_shanten.overall <= 1 &&
+                !result.any_riichi_opponent) {
                 kan_opt.recommended = true;
                 kan_opt.reason = "Closed Ankan — extra dora/ura-dora!";
             } else {
                 kan_opt.recommended = false;
-                kan_opt.reason = is_kakan
-                                     ? "Pass Kakan (avoid Chankan / extra dora)"
-                                     : "Pass Ankan (preserve wait flexibility)";
+                if (result.any_riichi_opponent) {
+                    kan_opt.reason = "Pass Kan vs Riichi — avoid gifting dora";
+                } else {
+                    kan_opt.reason = is_kakan
+                                         ? "Pass Kakan (avoid Chankan / extra dora)"
+                                         : "Pass Ankan (preserve wait flexibility)";
+                }
             }
             result.call_options.push_back(std::move(kan_opt));
         }

@@ -250,7 +250,7 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                             (!g_prev_active ||
                              non_cursor_fp != g_last_non_cursor_fp ||
                              g_last_verify.errors.size() != g_last_error_count)) {
-                            if (g_last_state.IsDealingOrPreDeal() || g_last_state.IsRoundOver()) {
+                            if (g_last_state.IsDealingOrPreDeal() || g_last_state.IsRoundOrMatchOver()) {
                                 g_last_non_cursor_fp = non_cursor_fp;
                                 g_last_error_count = g_last_verify.errors.size();
                             } else {

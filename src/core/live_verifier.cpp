@@ -169,7 +169,7 @@ InvariantReport VerifyLiveState(const GameState& state,
         return report;
     }
 
-    const bool is_round_over = state.IsRoundOver();
+    const bool is_round_over = state.IsRoundOrMatchOver();
 
     // 2. Seat indices, round wind, kyoku, and seat_wind permutation.
     {

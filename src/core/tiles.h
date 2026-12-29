@@ -144,12 +144,13 @@ struct PlayerState {
 namespace ActionMask {
     constexpr uint32_t kPass      = 0x01;
     constexpr uint32_t kChi       = 0x02;
-    constexpr uint32_t kDaiminkan = 0x04;
-    constexpr uint32_t kPonOrKan  = 0x08; // turn_mode==0: Self Kan (Ankan/Kakan); turn_mode==1: Pon
+    constexpr uint32_t kPon       = 0x04;
+    constexpr uint32_t kKan       = 0x08; // turn_mode==0: Self Kan (Ankan/Kakan); turn_mode==1: Daiminkan
     constexpr uint32_t kRiichi    = 0x10;
     constexpr uint32_t kRon       = 0x20;
     constexpr uint32_t kTsumo     = 0x40;
-    constexpr uint32_t kNineTerm  = 0x200;
+    constexpr uint32_t kMatchEnd  = 0x0100;
+    constexpr uint32_t kNineTerm  = 0x0200;
     constexpr uint32_t kRoundEnd  = 0x0500;
 }
 
@@ -185,6 +186,14 @@ struct GameState {
     bool IsRoundOver() const {
         return human_seat >= 0 && human_seat < 4 &&
                (players[human_seat].available_actions & ActionMask::kRoundEnd) == ActionMask::kRoundEnd;
+    }
+    bool IsMatchOver() const {
+        return human_seat >= 0 && human_seat < 4 &&
+               players[human_seat].turn_mode == 2 &&
+               players[human_seat].available_actions == ActionMask::kMatchEnd;
+    }
+    bool IsRoundOrMatchOver() const {
+        return IsRoundOver() || IsMatchOver();
     }
 };
 
