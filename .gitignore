@@ -1,0 +1,24 @@
+# Build & release artifacts
+build/
+dist/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Compiled binaries & debug symbols
+*.asi
+*.dll
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.zip
+
+# Runtime logs, snapshots, ImGui state & screenshots
+*.log
+*.jsonl
+imgui.ini
+*.png
+*.bmp
