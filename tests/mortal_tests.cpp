@@ -687,6 +687,484 @@ void TestMortalEndToEnd(const std::string& runtime_dir) {
     engine.Shutdown();
 }
 
+void TestSpGoalSolver(const std::string& runtime_dir) {
+    std::cout << "[TEST] TestSpGoalSolver (dir=" << runtime_dir << ")\n";
+
+    // 1. Bridge-only init (SP solver without loading Mortal-S42 weights)
+    mj::MortalEngine engine;
+    std::string status;
+    const bool bridge_ok = engine.InitBridgeOnlySync(runtime_dir, status);
+    std::cout << "  InitBridgeOnlySync: " << (bridge_ok ? "OK" : "FAILED")
+              << " (" << status << ")\n";
+    CHECK(bridge_ok);
+    CHECK(engine.IsBridgeReady());
+    CHECK(engine.IsSpReady());
+    CHECK(!engine.IsReady());
+    if (!bridge_ok) {
+        return;
+    }
+
+    auto print_sp = [](const char* label, bool ok, bool used_sp,
+                       const mj::AdviceResult& adv, double ms,
+                       const std::string& note) {
+        std::string sub_short = adv.primary_subtitle;
+        if (sub_short.size() > 72) {
+            sub_short = sub_short.substr(0, 69) + "...";
+        }
+        std::cout << "  [SP] " << label
+                  << " ok=" << (ok ? "true" : "false")
+                  << " used_sp=" << (used_sp ? "true" : "false")
+                  << " goal=" << mj::ObjectiveModeShortName(adv.effective_goal)
+                  << " title=\"" << adv.primary_title << "\""
+                  << " sub=\"" << sub_short << "\""
+                  << " ms=" << std::fixed << std::setprecision(1) << ms;
+        if (!note.empty()) {
+            std::cout << " note=\"" << note << "\"";
+        }
+        std::cout << "\n";
+    };
+
+    auto run_sp = [&](const char* label,
+                      mj::MortalEngine& eng,
+                      const mj::MjaiTracker::UpdateOutput& upd,
+                      const mj::GameState& st,
+                      mj::ObjectiveMode goal,
+                      const mj::CompletionFlags& comp,
+                      bool use_mortal_ai,
+                      bool use_sp_goal_solver,
+                      mj::AdviceResult& out_adv,
+                      double& out_ms,
+                      std::string& out_note,
+                      bool& out_used_sp) -> bool {
+        const auto baseline = mj::EvaluateGameState(st, goal, comp);
+        const bool ok = eng.EvaluateGoalSync(
+            upd, st, baseline, comp, use_mortal_ai, use_sp_goal_solver,
+            out_adv, out_ms, out_note, out_used_sp);
+        print_sp(label, ok, out_used_sp, out_adv, out_ms, out_note);
+        return ok;
+    };
+
+    const mj::MjaiTracker::UpdateOutput empty_upd;
+    const auto win_fast_comp = WinFastOnly();
+
+    // One-time warm-up to absorb LazyLock table decompression before steady-state latency checks
+    {
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m -> dora 2m
+        st.Human().hand = alloc.AllocNotation("222m456p406s78s11z9m");
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+
+        const auto baseline = mj::EvaluateGameState(st, mj::ObjectiveMode::Mangan, win_fast_comp);
+        mj::AdviceResult warmup_adv;
+        double warmup_ms = 0.0;
+        std::string warmup_note;
+        bool warmup_used_sp = false;
+        const bool warmup_ok = engine.EvaluateGoalSync(
+            empty_upd, st, baseline, win_fast_comp, false, true,
+            warmup_adv, warmup_ms, warmup_note, warmup_used_sp);
+        std::cout << "  SP cold table warmup: " << std::fixed << std::setprecision(1)
+                  << warmup_ms << " ms (ok=" << (warmup_ok ? "true" : "false") << ")\n";
+    }
+
+    // 2. Mangan mode (ObjectiveMode::Mangan)
+    {
+        // 2.1 Self turn: closed 5-han tenpai (3 dora 222m + red 5s + Riichi)
+        // Hand (14): 222m(3) + 456p(3) + 406s(3) + 78s(2) + 11z(2) + 9m(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m -> dora 2m
+        st.Human().hand = alloc.AllocNotation("222m456p406s78s11z9m");
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Mangan_Tenpai", engine, empty_upd, st,
+                               mj::ObjectiveMode::Mangan, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::RiichiDiscard);
+        CHECK(adv.recommended_hand_index >= 0 &&
+              adv.recommended_hand_index < static_cast<int>(st.Human().hand.size()) &&
+              st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34 == 8); // 9m
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 2.2 Call prompt: should PASS to stay closed (open Chi yields only Tanyao + red5 = 2 han)
+        // Hand (13): 234m(3) + 345p(3) + 40s(2) + 67s(2) + 22p(2) + 8s(1) = 13
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(8)); // 9m -> dora 1m (none in hand)
+        st.Human().hand = alloc.AllocNotation("234m345p40s67s22p8s");
+        const auto s3 = alloc.Alloc(20); // 3s
+        st.players[3].discards.push_back(s3);
+        st.last_discard = s3;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kChi | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Mangan_CallPass", engine, empty_upd, st,
+                               mj::ObjectiveMode::Mangan, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Pass);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 2.3 Call prompt: should CALL PON Yakuhai (5z + 222m dora + red5s = 5 han Mangan tenpai)
+        // Hand (13): 55z(2) + 222m(3) + 406s(3) + 78s(2) + 33p(2) + 1s(1) = 13
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m -> dora 2m
+        st.Human().hand = alloc.AllocNotation("55z222m406s78s33p1s");
+        const auto wh = alloc.Alloc(31); // 5z (White dragon)
+        st.players[1].discards.push_back(wh);
+        st.last_discard = wh;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPon | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Mangan_CallPon", engine, empty_upd, st,
+                               mj::ObjectiveMode::Mangan, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Pon);
+        CHECK(ms < 100.0);
+    }
+
+    // 3. Haneman mode (ObjectiveMode::Haneman)
+    {
+        // 3.1 Closed 5-han tenpai -> RiichiDiscard
+        // Hand (14): 222m(3) + 456p(3) + 406s(3) + 78s(2) + 11z(2) + 9m(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m -> dora 2m
+        st.Human().hand = alloc.AllocNotation("222m456p406s78s11z9m");
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Haneman_Tenpai", engine, empty_upd, st,
+                               mj::ObjectiveMode::Haneman, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::RiichiDiscard);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 3.2 Closed 1-shanten Honitsu + Ittsu + dora path -> discard off-suit 9p
+        // Hand (14): 123m(3) + 456m(3) + 78m(2) + 06m(2) + 9m(1) + 11z(2) + 9p(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 48);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m -> dora 2m
+        st.Human().hand = alloc.AllocNotation("123m456m78m06m9m11z9p");
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Haneman_Flush1Sh", engine, empty_upd, st,
+                               mj::ObjectiveMode::Haneman, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.recommended_hand_index >= 0 &&
+              adv.recommended_hand_index < static_cast<int>(st.Human().hand.size()) &&
+              st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34 == 17); // 9p
+        CHECK(ms < 100.0);
+    }
+
+    // 4. Riichi Ippatsu mode (ObjectiveMode::RiichiIppatsu)
+    {
+        // 4.1 Wide 8-wait ryanmen tenpai (6s/9s) -> RiichiDiscard
+        // Hand (14): 234m(3) + 456p(3) + 123s(3) + 78s(2) + 22z(2) + 9m(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("234m456p123s78s22z9m");
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("RiichiIppatsu_Wide", engine, empty_upd, st,
+                               mj::ObjectiveMode::RiichiIppatsu, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::RiichiDiscard);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 4.2 Early bad 1-wait kanchan tenpai (only 1 live 4s) with strong 1-tile tegawari ->
+        // either Hold Dama or pivot to 1-shanten avoids blindly Riichi'ing the 1-live-wait kanchan
+        // Hand (14): 234m(3) + 456p(3) + 35s(2) + 789s(3) + 22z(2) + 9m(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 56);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("234m456p35s789s22z9m");
+        // Three 4s visible in opponent discards -> only 1 live 4s
+        st.players[1].discards.push_back(alloc.Alloc(21)); // 4s
+        st.players[2].discards.push_back(alloc.Alloc(21)); // 4s
+        st.players[3].discards.push_back(alloc.Alloc(21)); // 4s
+        st.Human().available_actions = mj::ActionMask::kRiichi;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("RiichiIppatsu_HoldDama", engine, empty_upd, st,
+                               mj::ObjectiveMode::RiichiIppatsu, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Discard);
+        CHECK(adv.primary_subtitle.find("Hold Dama") != std::string::npos ||
+              (!adv.candidates.empty() && adv.candidates.front().shanten.overall == 1));
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 4.3 Call prompt in RiichiIppatsu -> MUST PASS
+        // Hand (13): 234m(3) + 456p(3) + 45s(2) + 78s(2) + 22z(2) + 1m(1) = 13
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("234m456p45s78s22z1m");
+        const auto s3 = alloc.Alloc(20); // 3s
+        st.players[3].discards.push_back(s3);
+        st.last_discard = s3;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions =
+            mj::ActionMask::kChi | mj::ActionMask::kPon | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const auto base = mj::EvaluateGameState(st, mj::ObjectiveMode::RiichiIppatsu, win_fast_comp);
+        const bool ok = run_sp("RiichiIppatsu_CallPass", engine, empty_upd, st,
+                               mj::ObjectiveMode::RiichiIppatsu, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(!ok);
+        CHECK(!used_sp);
+        CHECK(base.primary_action == mj::ActionKind::Pass);
+    }
+
+    // 5. Full Straight (ObjectiveMode::FullStraight) mode
+    {
+        // 5.1 Scarce missing rank (3m: 1 live) vs abundant rank (7m: 4 live)
+        // Hand (14): 12m(2) + 456m(3) + 89m(2) + 33p(2) + 55p(2) + 11z(2) + 7s(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(9)); // 1p
+        st.Human().hand = alloc.AllocNotation("12m456m89m33p55p11z7s");
+        st.players[1].discards.push_back(alloc.Alloc(2)); // 3m
+        st.players[2].discards.push_back(alloc.Alloc(2)); // 3m
+        st.players[3].discards.push_back(alloc.Alloc(2)); // 3m
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_ScarceRank", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.goal_note.find("Target Manzu (m)") != std::string::npos);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 5.2 Call prompt: aligned Chi (123m) -> CALL CHI
+        // Hand (13): 12m(2) + 456m(3) + 78m(2) + 33p(2) + 55p(2) + 11z(2) = 13
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(9)); // 1p
+        st.Human().hand = alloc.AllocNotation("12m456m78m33p55p11z");
+        const auto m3 = alloc.Alloc(2); // 3m
+        st.players[3].discards.push_back(m3);
+        st.last_discard = m3;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kChi | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_AlignedChi", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Chi);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 5.3 Call prompt: misaligned-only Chi (2m-3m-4m) -> PASS
+        // Hand (13): 34m(2) + 56m(2) + 789m(3) + 33p(2) + 55p(2) + 11z(2) = 13
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(9)); // 1p
+        st.Human().hand = alloc.AllocNotation("34m56m789m33p55p11z");
+        const auto m2 = alloc.Alloc(1); // 2m
+        st.players[3].discards.push_back(m2);
+        st.last_discard = m2;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kChi | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_MisalignedChi", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Pass);
+        CHECK(ms < 100.0);
+    }
+
+    // 7. Safety & Win-Prompt Guards (evaluated on SP engine)
+    {
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 44);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("222m456p406s78s11z9m");
+        const auto base = mj::EvaluateGameState(st, mj::ObjectiveMode::Mangan, win_fast_comp);
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+
+        // 7.1 Opponent Riichi Betaori fold guard
+        mj::AdviceResult fold_base = base;
+        fold_base.primary_subtitle = "Fold vs Riichi: 1m is genbutsu";
+        const bool fold_ok = engine.EvaluateGoalSync(
+            empty_upd, st, fold_base, win_fast_comp, false, true,
+            adv, ms, note, used_sp);
+        std::cout << "  [SP] Guard_BetaoriFold ok=" << (fold_ok ? "true" : "false")
+                  << " used_sp=" << (used_sp ? "true" : "false") << "\n";
+        CHECK(!fold_ok);
+
+        // 7.2 Valid goal-hitting Tsumo guard
+        mj::AdviceResult tsumo_base = base;
+        tsumo_base.primary_action = mj::ActionKind::Tsumo;
+        tsumo_base.is_warning = false;
+        const bool tsumo_ok = engine.EvaluateGoalSync(
+            empty_upd, st, tsumo_base, win_fast_comp, false, true,
+            adv, ms, note, used_sp);
+        std::cout << "  [SP] Guard_ValidTsumo ok=" << (tsumo_ok ? "true" : "false")
+                  << " used_sp=" << (used_sp ? "true" : "false") << "\n";
+        CHECK(!tsumo_ok);
+
+        // 7.3 Missing-goal Ron warning guard
+        mj::AdviceResult warn_base = base;
+        warn_base.primary_action = mj::ActionKind::Pass;
+        warn_base.is_warning = true;
+        const bool warn_ok = engine.EvaluateGoalSync(
+            empty_upd, st, warn_base, win_fast_comp, false, true,
+            adv, ms, note, used_sp);
+        std::cout << "  [SP] Guard_MissingGoalRonWarn ok=" << (warn_ok ? "true" : "false")
+                  << " used_sp=" << (used_sp ? "true" : "false") << "\n";
+        CHECK(!warn_ok);
+    }
+
+    engine.Shutdown();
+
+    // 6. Auto Mode Viability Pivot (ObjectiveMode::Auto) with full Mortal-S42 + SP engine
+    mj::MortalEngine full_engine;
+    std::string full_status;
+    const bool full_ok = full_engine.InitSync(runtime_dir, 4, full_status);
+    std::cout << "  InitSync (Auto pivot): " << (full_ok ? "OK" : "FAILED")
+              << " (" << full_status << ")\n";
+    CHECK(full_ok);
+    if (!full_ok) {
+        return;
+    }
+
+    mj::CompletionFlags ittsu_comp = WinFastOnly();
+    ittsu_comp.need_full_straight = true;
+
+    {
+        // 6.1 Late-round (wall_remaining = 12) 3-shanten Full Straight -> pivot to Mortal-S42
+        // Hand (14): 124578m(6) + 24p(2) + 77p(2) + 68s(2) + 3z(1) + 5z(1) = 14 (ittsu_shanten == 3)
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 12);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("124578m24p77p68s3z5z");
+        // Verify ResolveEffectiveGoal truly starts in FullStraight before pivoting!
+        CHECK(mj::ResolveEffectiveGoal(mj::ObjectiveMode::Auto, st, ittsu_comp) == mj::ObjectiveMode::FullStraight);
+
+        mj::MjaiTracker::UpdateOutput upd;
+        upd.round_reset = true;
+        upd.synced = true;
+        upd.player_id = 0;
+        upd.events.push_back(
+            R"({"type":"start_kyoku","bakaze":"E","dora_marker":"1m","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"tehais":[["1m","2m","4m","5m","7m","8m","2p","4p","7p","7p","6s","8s","W"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"],["?","?","?","?","?","?","?","?","?","?","?","?","?"]]})");
+        upd.events.push_back(R"({"type":"tsumo","actor":0,"pai":"P"})");
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Auto_LatePivotMortal", full_engine, upd, st,
+                               mj::ObjectiveMode::Auto, ittsu_comp,
+                               true, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(adv.effective_goal == mj::ObjectiveMode::WinFast);
+        CHECK(!used_sp);
+        CHECK(adv.goal_note.find("Auto -> Mortal-S42") != std::string::npos);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 6.2 Early-round (wall_remaining = 56) 1-shanten Full Straight -> stay on SP FullStraight
+        // Hand (14): 12m(2) + 456m(3) + 78m(2) + 33p(2) + 55p(2) + 11z(2) + 9s(1) = 14
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 56);
+        st.dora_indicators.push_back(alloc.Alloc(9)); // 1p
+        st.Human().hand = alloc.AllocNotation("12m456m78m33p55p11z9s");
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("Auto_EarlyFullStraight", full_engine, empty_upd, st,
+                               mj::ObjectiveMode::Auto, ittsu_comp,
+                               true, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(adv.effective_goal == mj::ObjectiveMode::FullStraight);
+        CHECK(used_sp);
+        CHECK(ms < 100.0);
+    }
+
+    full_engine.Shutdown();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -695,6 +1173,7 @@ int main(int argc, char** argv) {
 
     if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
         TestMortalEndToEnd(argv[1]);
+        TestSpGoalSolver(argv[1]);
     } else {
         std::cout << "[SKIP] TestMortalEndToEnd (pass runtime directory as argv[1])\n";
     }

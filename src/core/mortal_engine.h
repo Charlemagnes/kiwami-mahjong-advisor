@@ -24,8 +24,11 @@ public:
 
     // Synchronous API (for tests)
     bool InitSync(const std::string& runtime_dir, int num_threads, std::string& out_status);
+    bool InitBridgeOnlySync(const std::string& runtime_dir, std::string& out_status);
     void Shutdown();
     bool IsReady() const;
+    bool IsBridgeReady() const;
+    bool IsSpReady() const;
     std::string GetStatus() const;
 
     bool SyncAndEvaluate(const MjaiTracker::UpdateOutput& mjai_update,
@@ -35,17 +38,32 @@ public:
                          double& out_latency_ms,
                          std::string& out_note);
 
+    bool EvaluateGoalSync(const MjaiTracker::UpdateOutput& mjai_update,
+                          const GameState& state,
+                          const AdviceResult& baseline,
+                          const CompletionFlags& completion,
+                          bool use_mortal_ai,
+                          bool use_sp_goal_solver,
+                          AdviceResult& out_advice,
+                          double& out_latency_ms,
+                          std::string& out_note,
+                          bool& out_used_sp);
+
     // Asynchronous background-thread API (for dx11_hook.cpp — zero FPS impact)
     void StartAsyncInit(const std::string& runtime_dir, int num_threads);
     void SubmitSyncOnly(const MjaiTracker::UpdateOutput& mjai_update);
     void SubmitEvaluation(uint64_t fingerprint,
                           const MjaiTracker::UpdateOutput& mjai_update,
                           const GameState& state,
-                          const AdviceResult& baseline);
+                          const AdviceResult& baseline,
+                          const CompletionFlags& completion = {},
+                          bool use_mortal_ai = true,
+                          bool use_sp_goal_solver = true);
     bool TryConsumeResult(uint64_t expected_fingerprint,
                           AdviceResult& out_advice,
                           double& out_latency_ms,
-                          std::string& out_note);
+                          std::string& out_note,
+                          bool* out_used_sp = nullptr);
 
 private:
     struct Runtime;
@@ -56,6 +74,7 @@ private:
         std::vector<std::string> events;
     };
 
+    bool InitBridgeOnlyLocked(const std::string& runtime_dir, std::string& out_status);
     bool InitRuntimeLocked(const std::string& runtime_dir, int num_threads, std::string& out_status);
     void DestroyRuntimeLocked();
     void ApplySyncLocked(const PendingSync& sync, std::string& out_note);
@@ -64,6 +83,23 @@ private:
                         AdviceResult& out_advice,
                         double& out_latency_ms,
                         std::string& out_note);
+    bool EvaluateSpGoalLocked(const GameState& state,
+                              const AdviceResult& baseline,
+                              AdviceResult& out_advice,
+                              double& out_latency_ms,
+                              std::string& out_note,
+                              float& out_best_prob,
+                              bool& out_guard_blocked,
+                              bool& out_sp_usable);
+    bool EvaluateUnifiedLocked(const GameState& state,
+                               const AdviceResult& baseline,
+                               const CompletionFlags& completion,
+                               bool use_mortal_ai,
+                               bool use_sp_goal_solver,
+                               AdviceResult& out_advice,
+                               double& out_latency_ms,
+                               std::string& out_note,
+                               bool& out_used_sp);
     void WorkerLoop();
     void EnsureWorkerStartedLocked();
 
@@ -73,6 +109,8 @@ private:
     std::thread worker_;
 
     std::atomic<bool> ready_{false};
+    std::atomic<bool> bridge_ready_{false};
+    std::atomic<bool> sp_ready_{false};
     bool stop_requested_ = false;
     std::string status_ = "Idle";
 
@@ -88,6 +126,9 @@ private:
     uint64_t pending_fp_ = 0;
     GameState pending_state_{};
     AdviceResult pending_baseline_{};
+    CompletionFlags pending_completion_{};
+    bool pending_use_mortal_ = true;
+    bool pending_use_sp_ = true;
 
     // Latest completed evaluation result.
     bool has_result_ = false;
@@ -95,6 +136,7 @@ private:
     AdviceResult result_advice_{};
     double result_ms_ = 0.0;
     std::string result_note_;
+    bool result_used_sp_ = false;
 
     std::unique_ptr<Runtime> runtime_;
 };

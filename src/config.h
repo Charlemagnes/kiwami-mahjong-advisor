@@ -10,6 +10,7 @@ struct Config {
     bool debug_view = false;
     bool log_snapshots = true;
     bool use_mortal_ai = true;
+    bool use_sp_goal_solver = true;
     int mortal_threads = 4;
     int toggle_key = 0x77; // F8
     int goal_key = 0x78;   // F9

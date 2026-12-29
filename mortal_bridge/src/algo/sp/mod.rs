@@ -26,11 +26,13 @@
 
 mod calc;
 mod candidate;
+mod goal;
 mod state;
 mod tile;
 
 pub use calc::SPCalculator;
 pub use candidate::{Candidate, CandidateColumn};
+pub use goal::*;
 pub use state::InitState;
 pub use tile::RequiredTile;
 

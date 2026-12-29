@@ -372,19 +372,28 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                         }
                     }
 
-                    const bool mortal_active_for_goal =
-                        g_config.use_mortal_ai &&
-                        g_mortal_engine.IsReady() &&
-                        g_cached_advice.effective_goal == mj::ObjectiveMode::WinFast &&
+                    const bool engine_any_ready =
+                        g_mortal_engine.IsReady() || g_mortal_engine.IsSpReady();
+                    const bool can_eval_turn =
                         !g_last_state.IsDealingOrPreDeal() &&
                         !g_last_state.IsRoundOrMatchOver() &&
                         (g_last_state.Human().turn_mode == 0 || g_last_state.Human().turn_mode == 1);
+                    const bool need_mortal =
+                        g_config.use_mortal_ai && g_mortal_engine.IsReady() &&
+                        (g_cached_advice.effective_goal == mj::ObjectiveMode::WinFast ||
+                         g_goal == mj::ObjectiveMode::Auto);
+                    const bool need_sp =
+                        g_config.use_sp_goal_solver && g_mortal_engine.IsSpReady() &&
+                        g_cached_advice.effective_goal != mj::ObjectiveMode::WinFast;
+                    const bool should_submit_eval = can_eval_turn && (need_mortal || need_sp);
 
-                    if (mortal_active_for_goal &&
+                    if (should_submit_eval &&
                         (mjai_update.round_reset ||
                          !mjai_update.events.empty() ||
                          cur_nc_fp != g_last_mortal_submitted_fp)) {
-                        g_mortal_engine.SubmitEvaluation(cur_nc_fp, mjai_update, g_last_state, g_cached_advice);
+                        g_mortal_engine.SubmitEvaluation(
+                            cur_nc_fp, mjai_update, g_last_state, g_cached_advice,
+                            g_config.completion, g_config.use_mortal_ai, g_config.use_sp_goal_solver);
                         g_last_mortal_submitted_fp = cur_nc_fp;
                     } else if (g_config.use_mortal_ai &&
                                g_mortal_engine.IsReady() &&
@@ -392,29 +401,31 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                         g_mortal_engine.SubmitSyncOnly(mjai_update);
                     }
 
-                    if (g_config.use_mortal_ai && g_mortal_engine.IsReady()) {
-                        mj::AdviceResult mortal_advice;
-                        double mortal_ms = 0.0;
-                        std::string mortal_note;
-                        if (g_mortal_engine.TryConsumeResult(cur_nc_fp, mortal_advice, mortal_ms, mortal_note)) {
-                            if (mortal_advice.recommended_hand_index >= 0) {
-                                mortal_advice.cursor_delta =
-                                    mortal_advice.recommended_hand_index - g_last_state.hovered_hand_idx;
-                                mortal_advice.cursor_on_best =
-                                    (g_last_state.hovered_hand_idx == mortal_advice.recommended_hand_index);
+                    if (engine_any_ready) {
+                        mj::AdviceResult engine_advice;
+                        double engine_ms = 0.0;
+                        std::string engine_note;
+                        bool used_sp = false;
+                        if (g_mortal_engine.TryConsumeResult(cur_nc_fp, engine_advice, engine_ms, engine_note, &used_sp)) {
+                            if (engine_advice.recommended_hand_index >= 0) {
+                                engine_advice.cursor_delta =
+                                    engine_advice.recommended_hand_index - g_last_state.hovered_hand_idx;
+                                engine_advice.cursor_on_best =
+                                    (g_last_state.hovered_hand_idx == engine_advice.recommended_hand_index);
                             }
-                            g_cached_advice = std::move(mortal_advice);
+                            g_cached_advice = std::move(engine_advice);
                             g_mortal_applied_nc_fp = cur_nc_fp;
                             if (cur_nc_fp != g_last_mortal_logged_nc_fp) {
-                                LogInfo("[MORTAL] %s (idx=%d, %.1f ms)",
+                                LogInfo("[%s] %s (idx=%d, %.1f ms)",
+                                        used_sp ? "SP" : "MORTAL",
                                         g_cached_advice.primary_title.c_str(),
                                         g_cached_advice.recommended_hand_index,
-                                        mortal_ms);
+                                        engine_ms);
                                 g_last_mortal_logged_nc_fp = cur_nc_fp;
                             }
-                        } else if (!mortal_note.empty() && mortal_note != g_last_mortal_note) {
-                            LogWarn("[MORTAL] %s", mortal_note.c_str());
-                            g_last_mortal_note = std::move(mortal_note);
+                        } else if (!engine_note.empty() && engine_note != g_last_mortal_note) {
+                            LogWarn("[ENGINE] %s", engine_note.c_str());
+                            g_last_mortal_note = std::move(engine_note);
                         }
                     }
                 } else {
@@ -612,11 +623,14 @@ bool InitHook(HMODULE self_module) {
         LogInfo("No existing INI found; saving default config to %s", GetDefaultIniPath().c_str());
         SaveConfig(g_config);
     }
-    if (g_config.use_mortal_ai) {
+    if (g_config.use_mortal_ai || g_config.use_sp_goal_solver) {
         const std::string module_dir = GetModuleDirectory();
         g_mortal_engine.StartAsyncInit(module_dir, g_config.mortal_threads);
-        LogInfo("Mortal AI background init started (dir=%s, threads=%d)",
-                module_dir.c_str(), g_config.mortal_threads);
+        LogInfo("Engine background init started (dir=%s, mortal=%d, sp=%d, threads=%d)",
+                module_dir.c_str(),
+                g_config.use_mortal_ai ? 1 : 0,
+                g_config.use_sp_goal_solver ? 1 : 0,
+                g_config.mortal_threads);
     }
     g_goal = static_cast<mj::ObjectiveMode>(std::clamp(g_config.default_goal, 0, 5));
     g_cache_dirty = true;

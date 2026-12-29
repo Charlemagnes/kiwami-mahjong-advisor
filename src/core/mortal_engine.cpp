@@ -64,6 +64,73 @@ using MortalStateEncodeV4Fn = int32_t (*)(const void* handle,
                                           size_t err_cap);
 using MortalStateBriefInfoFn = int32_t (*)(const void* handle, char* out_buf, size_t out_cap);
 
+// objective values:
+// 0 = StandardEV, 1 = ManganProb, 2 = HanemanProb, 3 = FullStraightProb, 4 = RiichiIppatsuProb
+struct MortalSpRequest {
+    uint8_t tehai[34];           // concealed hand tile counts (excluding melds)
+    uint8_t akas_in_hand[3];     // 0/1 for red 5m, 5p, 5s in concealed hand
+    uint8_t tiles_seen[34];      // total visible counts (hand + melds + discards + dora indicators)
+    uint8_t akas_seen[3];        // 0/1 for red 5m, 5p, 5s seen anywhere
+    uint8_t chis[4];             // lowest tile34 of each open Chi meld
+    uint8_t num_chis;
+    uint8_t pons[4];             // tile34 of each Pon meld
+    uint8_t num_pons;
+    uint8_t minkans[4];          // tile34 of each open Kan (Daiminkan/Kakan)
+    uint8_t num_minkans;
+    uint8_t ankans[4];           // tile34 of each closed Ankan
+    uint8_t num_ankans;
+    uint8_t dora_indicators[5];  // revealed upper dora indicator tile34s (0..33)
+    uint8_t num_dora_indicators;
+    uint8_t bakaze;              // 27..30 (E/S/W/N)
+    uint8_t jikaze;              // 27..30 (E/S/W/N)
+    uint8_t is_menzen;           // 0/1 (no chis/pons/minkans; ankan stays menzen)
+    uint8_t can_riichi;          // 0/1 (closed && score >= 1000 && wall >= 4 && !already_riichi)
+    uint8_t is_furiten;          // 0/1 (disables opponent Ron in immediate Ippatsu cycle)
+    uint8_t kuitan_enabled;      // 0/1
+    uint8_t min_han;             // 1 or 2
+    uint8_t num_doras_in_fuuro;  // upper dora + red5 in melds + any 2nd red5p in hand
+    uint8_t can_discard;         // 1 = 3n+2 discard eval, 0 = 3n+1 draw-only eval (Pass baseline)
+    uint8_t tsumos_left;         // 1..17
+    uint8_t objective;           // 0..4
+    int8_t  ittsu_suit;          // -1 = auto best alive suit(s), 0=m, 1=p, 2=s
+    uint8_t double_riichi_ok;    // 0/1
+    uint8_t haitei_ok;           // 0/1
+};
+
+struct MortalSpCandidate {
+    uint8_t tile;                  // 0..33, or 34=5mr, 35=5pr, 36=5sr, or 37=None (can_discard==0)
+    int8_t  shanten_after;         // general shanten (or ittsu shanten for FullStraight)
+    uint8_t shanten_down;          // 0/1
+    uint8_t recommend_riichi;      // 0/1 (only when can_riichi==1 && shanten_after==0)
+    float   goal_prob;             // 0.0..1.0 exact goal probability (max of riichi_now / dama_hold)
+    float   goal_prob_riichi_now;  // 0.0..1.0 if declaring Riichi immediately (when tenpai && can_riichi)
+    float   goal_prob_dama_hold;   // 0.0..1.0 if holding Dama for tegawari (when tenpai && can_riichi)
+    float   win_prob;              // 0.0..1.0 overall win probability
+    float   tenpai_prob;           // 0.0..1.0 tenpai probability
+    float   exp_points;            // expected points (secondary info)
+    uint8_t num_required_tiles;    // immediate live ukeire count
+    int8_t  ittsu_suit_used;       // 0..2 for FullStraight, else -1
+    uint8_t _pad[2];
+};
+
+struct MortalSpResult {
+    uint32_t count;                // 0..14
+    int8_t   cur_shanten;          // current shanten (general or best ittsu)
+    uint8_t  usable;               // 1 if DP ran (shanten <= 3), 0 if shanten >= 4 / impossible
+    int8_t   best_ittsu_suit;      // 0..2 for FullStraight, else -1
+    uint8_t  _pad;
+    MortalSpCandidate candidates[14];
+};
+
+static_assert(sizeof(MortalSpRequest) == 114, "MortalSpRequest ABI mismatch");
+static_assert(sizeof(MortalSpCandidate) == 32, "MortalSpCandidate ABI mismatch");
+static_assert(sizeof(MortalSpResult) == 456, "MortalSpResult ABI mismatch");
+
+using MortalSpEvaluateFn = int32_t (*)(const MortalSpRequest* req,
+                                       MortalSpResult* out_res,
+                                       char* err_buf,
+                                       size_t err_cap);
+
 using OrtGetApiBaseFn = const OrtApiBase*(ORT_API_CALL*)(void);
 
 struct BridgeApi {
@@ -76,6 +143,7 @@ struct BridgeApi {
     MortalStateGetKanTilesFn get_kan_tiles = nullptr;
     MortalStateEncodeV4Fn encode_v4 = nullptr;
     MortalStateBriefInfoFn brief_info = nullptr;
+    MortalSpEvaluateFn sp_evaluate = nullptr;
 
     bool IsComplete() const {
         return create && clone && destroy && update && can_act && get_cans &&
@@ -306,6 +374,235 @@ std::string JoinPath(const std::string& dir, const char* filename) {
     return dir + "\\" + filename;
 }
 
+uint8_t ObjectiveToSpCode(ObjectiveMode goal) {
+    switch (goal) {
+        case ObjectiveMode::Mangan:        return 1;
+        case ObjectiveMode::Haneman:       return 2;
+        case ObjectiveMode::FullStraight:  return 3;
+        case ObjectiveMode::RiichiIppatsu: return 4;
+        default:                           return 0;
+    }
+}
+
+float GoalAutoPivotThreshold(ObjectiveMode goal) {
+    switch (goal) {
+        case ObjectiveMode::FullStraight:  return 0.05f;
+        case ObjectiveMode::Haneman:       return 0.05f;
+        case ObjectiveMode::Mangan:        return 0.08f;
+        case ObjectiveMode::RiichiIppatsu: return 0.04f;
+        default:                           return 0.0f;
+    }
+}
+
+int Red5SuitForTile34(int tile34) {
+    if (tile34 == 4) return 0;
+    if (tile34 == 13) return 1;
+    if (tile34 == 22) return 2;
+    return -1;
+}
+
+std::pair<int, bool> SpTileToTile34AndRed(uint8_t sp_tile) {
+    if (sp_tile == 34) return {4, true};
+    if (sp_tile == 35) return {13, true};
+    if (sp_tile == 36) return {22, true};
+    return {static_cast<int>(sp_tile), false};
+}
+
+std::string ExtractReasonBody(const std::string& reason) {
+    const size_t sep = reason.find(" | ");
+    if (sep != std::string::npos) {
+        return reason.substr(sep + 3);
+    }
+    return reason;
+}
+
+struct SpRedDoraInfo {
+    std::array<int, 3> hand_red_count{};
+    std::array<uint8_t, 3> akas_in_hand{};
+    std::array<uint8_t, 3> akas_seen{};
+    int meld_doras = 0;
+
+    int TotalFuuroDoras() const {
+        int extra = 0;
+        for (int s = 0; s < 3; ++s) {
+            if (hand_red_count[static_cast<size_t>(s)] > 1) {
+                extra += hand_red_count[static_cast<size_t>(s)] - 1;
+            }
+        }
+        return meld_doras + extra;
+    }
+};
+
+SpRedDoraInfo CollectSpRedDoraInfo(const GameState& state,
+                                   const std::array<int, kNumTileTypes>& visible,
+                                   const std::array<int, kNumTileTypes>& dora_table) {
+    SpRedDoraInfo info{};
+    const auto& human = state.Human();
+
+    if (state.red_dora_enabled) {
+        for (const auto& t : human.hand) {
+            if (t.is_red5) {
+                const int s = Red5SuitForTile34(t.tile34);
+                if (s >= 0) {
+                    const size_t su = static_cast<size_t>(s);
+                    info.hand_red_count[su] += 1;
+                    info.akas_in_hand[su] = 1;
+                    info.akas_seen[su] = 1;
+                }
+            }
+        }
+    }
+
+    for (const auto& m : human.melds) {
+        for (const auto& t : m.tiles) {
+            if (IsValidTile34(t.tile34)) {
+                info.meld_doras += dora_table[static_cast<size_t>(t.tile34)];
+            }
+            if (state.red_dora_enabled && t.is_red5) {
+                info.meld_doras += 1;
+                const int s = Red5SuitForTile34(t.tile34);
+                if (s >= 0) {
+                    info.akas_seen[static_cast<size_t>(s)] = 1;
+                }
+            }
+        }
+    }
+
+    if (state.red_dora_enabled) {
+        for (const auto& pl : state.players) {
+            for (const auto& t : pl.discards) {
+                if (t.is_red5) {
+                    const int s = Red5SuitForTile34(t.tile34);
+                    if (s >= 0) {
+                        info.akas_seen[static_cast<size_t>(s)] = 1;
+                    }
+                }
+            }
+            for (const auto& m : pl.melds) {
+                for (const auto& t : m.tiles) {
+                    if (t.is_red5) {
+                        const int s = Red5SuitForTile34(t.tile34);
+                        if (s >= 0) {
+                            info.akas_seen[static_cast<size_t>(s)] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& t : state.dora_indicators) {
+            if (t.is_red5) {
+                const int s = Red5SuitForTile34(t.tile34);
+                if (s >= 0) {
+                    info.akas_seen[static_cast<size_t>(s)] = 1;
+                }
+            }
+        }
+        constexpr std::array<int, 3> kFiveTiles = {4, 13, 22};
+        for (size_t s = 0; s < 3; ++s) {
+            if (visible[static_cast<size_t>(kFiveTiles[s])] >= 4) {
+                info.akas_seen[s] = 1;
+            }
+        }
+    }
+
+    return info;
+}
+
+MortalSpRequest BuildSpRequest(const GameState& state,
+                               const std::array<int, kNumTileTypes>& counts,
+                               const std::vector<Meld>& melds,
+                               const std::array<int, kNumTileTypes>& visible,
+                               const std::array<uint8_t, 3>& akas_in_hand,
+                               const std::array<uint8_t, 3>& akas_seen,
+                               int num_doras_in_fuuro,
+                               uint8_t can_discard,
+                               uint8_t can_riichi,
+                               ObjectiveMode goal,
+                               int8_t ittsu_suit = -1) {
+    MortalSpRequest req{};
+    const auto& human = state.Human();
+
+    for (size_t i = 0; i < 34; ++i) {
+        const int th = std::clamp(counts[i], 0, 4);
+        req.tehai[i] = static_cast<uint8_t>(th);
+        req.tiles_seen[i] = static_cast<uint8_t>(std::clamp(visible[i], th, 4));
+    }
+
+    for (size_t s = 0; s < 3; ++s) {
+        req.akas_in_hand[s] = akas_in_hand[s] ? 1 : 0;
+        req.akas_seen[s] = akas_seen[s] ? 1 : 0;
+    }
+
+    for (const auto& m : melds) {
+        if (!IsValidTile34(m.base_tile34)) {
+            continue;
+        }
+        const uint8_t base = static_cast<uint8_t>(m.base_tile34);
+        if (m.type == MeldType::Chi) {
+            if (req.num_chis < 4) {
+                req.chis[req.num_chis++] = base;
+            }
+        } else if (m.type == MeldType::Pon) {
+            if (req.num_pons < 4) {
+                req.pons[req.num_pons++] = base;
+            }
+        } else if (m.type == MeldType::Daiminkan || m.type == MeldType::Kakan) {
+            if (req.num_minkans < 4) {
+                req.minkans[req.num_minkans++] = base;
+            }
+        } else if (m.type == MeldType::Ankan) {
+            if (req.num_ankans < 4) {
+                req.ankans[req.num_ankans++] = base;
+            }
+        }
+    }
+
+    for (const auto& ind : state.dora_indicators) {
+        if (req.num_dora_indicators >= 5) {
+            break;
+        }
+        if (IsValidTile34(ind.tile34)) {
+            req.dora_indicators[req.num_dora_indicators++] = static_cast<uint8_t>(ind.tile34);
+        }
+    }
+
+    req.bakaze = static_cast<uint8_t>(27 + std::clamp(state.round_wind, 0, 3));
+    req.jikaze = static_cast<uint8_t>(27 + std::clamp(human.seat_wind, 0, 3));
+    req.is_menzen = (req.num_chis == 0 && req.num_pons == 0 && req.num_minkans == 0) ? 1 : 0;
+    req.can_riichi = (req.is_menzen != 0 && can_riichi != 0) ? 1 : 0;
+    req.is_furiten = human.furiten ? 1 : 0;
+    req.kuitan_enabled = state.kuitan_enabled ? 1 : 0;
+    req.min_han = static_cast<uint8_t>(std::clamp(state.min_han, 1, 2));
+    req.num_doras_in_fuuro = static_cast<uint8_t>(std::clamp(num_doras_in_fuuro, 0, 255));
+    req.can_discard = can_discard ? 1 : 0;
+    req.tsumos_left = static_cast<uint8_t>(std::clamp((state.wall_remaining + 3) / 4, 1, 17));
+    req.objective = ObjectiveToSpCode(goal);
+    req.ittsu_suit = ittsu_suit;
+    req.double_riichi_ok = (human.discards.empty() && state.wall_remaining >= 66 && req.is_menzen != 0) ? 1 : 0;
+    req.haitei_ok = (state.wall_remaining <= 4) ? 1 : 0;
+    return req;
+}
+
+int FindMatchingSpCandidate(const DiscardCandidate& cand, const MortalSpResult& res) {
+    const int count = static_cast<int>(std::min<uint32_t>(res.count, 14));
+    int exact_idx = -1;
+    int fallback_idx = -1;
+    for (int i = 0; i < count; ++i) {
+        const auto [t34, is_red] = SpTileToTile34AndRed(res.candidates[i].tile);
+        if (t34 != cand.tile.tile34) {
+            continue;
+        }
+        if (is_red == cand.tile.is_red5) {
+            exact_idx = i;
+            break;
+        }
+        if (fallback_idx < 0) {
+            fallback_idx = i;
+        }
+    }
+    return (exact_idx >= 0) ? exact_idx : fallback_idx;
+}
+
 } // namespace
 
 struct MortalEngine::Runtime {
@@ -409,15 +706,10 @@ MortalEngine::~MortalEngine() {
     Shutdown();
 }
 
-bool MortalEngine::InitRuntimeLocked(const std::string& runtime_dir, int num_threads, std::string& out_status) {
+bool MortalEngine::InitBridgeOnlyLocked(const std::string& runtime_dir, std::string& out_status) {
     DestroyRuntimeLocked();
-    ready_.store(false, std::memory_order_release);
 
-    const int threads = std::clamp(num_threads, 1, 16);
     const std::string bridge_path = JoinPath(runtime_dir, "mortal_bridge.dll");
-    const std::string ort_path = JoinPath(runtime_dir, "onnxruntime.dll");
-    const std::string model_path = JoinPath(runtime_dir, "mortal.onnx");
-
     runtime_->bridge_dll = LoadLibraryA(bridge_path.c_str());
     if (!runtime_->bridge_dll) {
         out_status = "Missing mortal_bridge.dll";
@@ -435,105 +727,143 @@ bool MortalEngine::InitRuntimeLocked(const std::string& runtime_dir, int num_thr
     LoadProc(runtime_->bridge_dll, "mortal_state_get_kan_tiles", b.get_kan_tiles);
     LoadProc(runtime_->bridge_dll, "mortal_state_encode_v4", b.encode_v4);
     LoadProc(runtime_->bridge_dll, "mortal_state_brief_info", b.brief_info);
+    LoadProc(runtime_->bridge_dll, "mortal_sp_evaluate", b.sp_evaluate);
     if (!b.IsComplete()) {
         out_status = "Invalid mortal_bridge.dll exports";
         DestroyRuntimeLocked();
         return false;
     }
 
+    bridge_ready_.store(true, std::memory_order_release);
+    sp_ready_.store(b.sp_evaluate != nullptr, std::memory_order_release);
+    out_status = (b.sp_evaluate != nullptr) ? "Ready (SP bridge only)" : "Bridge loaded (no SP export)";
+    return true;
+}
+
+bool MortalEngine::InitRuntimeLocked(const std::string& runtime_dir, int num_threads, std::string& out_status) {
+    std::string bridge_status;
+    if (!InitBridgeOnlyLocked(runtime_dir, bridge_status)) {
+        out_status = std::move(bridge_status);
+        return false;
+    }
+
+    const int threads = std::clamp(num_threads, 1, 16);
+    const std::string ort_path = JoinPath(runtime_dir, "onnxruntime.dll");
+    const std::string model_path = JoinPath(runtime_dir, "mortal.onnx");
+
+    auto release_ort_only = [&]() {
+        if (runtime_->ort) {
+            if (runtime_->mem_info) {
+                runtime_->ort->ReleaseMemoryInfo(runtime_->mem_info);
+                runtime_->mem_info = nullptr;
+            }
+            if (runtime_->session) {
+                runtime_->ort->ReleaseSession(runtime_->session);
+                runtime_->session = nullptr;
+            }
+            if (runtime_->session_opts) {
+                runtime_->ort->ReleaseSessionOptions(runtime_->session_opts);
+                runtime_->session_opts = nullptr;
+            }
+            if (runtime_->env) {
+                runtime_->ort->ReleaseEnv(runtime_->env);
+                runtime_->env = nullptr;
+            }
+        }
+        runtime_->ort = nullptr;
+        runtime_->obs_buf.clear();
+        if (runtime_->ort_dll) {
+            FreeLibrary(runtime_->ort_dll);
+            runtime_->ort_dll = nullptr;
+        }
+        ready_.store(false, std::memory_order_release);
+    };
+
+    auto fail_ort = [&](const std::string& ort_err) -> bool {
+        release_ort_only();
+        if (sp_ready_.load(std::memory_order_acquire)) {
+            out_status = "Ready (SP only — " + ort_err + ")";
+            return true;
+        }
+        out_status = ort_err;
+        return false;
+    };
+
     runtime_->ort_dll = LoadLibraryA(ort_path.c_str());
     if (!runtime_->ort_dll) {
-        out_status = "Missing onnxruntime.dll";
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("Missing onnxruntime.dll");
     }
 
     OrtGetApiBaseFn get_api_base = nullptr;
     if (!LoadProc(runtime_->ort_dll, "OrtGetApiBase", get_api_base) || !get_api_base) {
-        out_status = "Missing OrtGetApiBase export";
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("Missing OrtGetApiBase export");
     }
 
     const OrtApiBase* api_base = get_api_base();
     if (!api_base) {
-        out_status = "OrtGetApiBase returned null";
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("OrtGetApiBase returned null");
     }
 
     runtime_->ort = api_base->GetApi(ORT_API_VERSION);
     if (!runtime_->ort) {
-        out_status = "ONNX Runtime API version mismatch";
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("ONNX Runtime API version mismatch");
     }
 
     const OrtApi* ort = runtime_->ort;
     OrtStatus* st = ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "MortalEngine", &runtime_->env);
     if (st) {
-        out_status = "CreateEnv: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("CreateEnv: " + ConsumeOrtStatus(ort, st));
     }
 
     st = ort->CreateSessionOptions(&runtime_->session_opts);
     if (st) {
-        out_status = "CreateSessionOptions: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("CreateSessionOptions: " + ConsumeOrtStatus(ort, st));
     }
 
     st = ort->SetIntraOpNumThreads(runtime_->session_opts, threads);
     if (st) {
-        out_status = "SetIntraOpNumThreads: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("SetIntraOpNumThreads: " + ConsumeOrtStatus(ort, st));
     }
 
     st = ort->SetInterOpNumThreads(runtime_->session_opts, 1);
     if (st) {
-        out_status = "SetInterOpNumThreads: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("SetInterOpNumThreads: " + ConsumeOrtStatus(ort, st));
     }
 
     st = ort->SetSessionGraphOptimizationLevel(runtime_->session_opts, ORT_ENABLE_ALL);
     if (st) {
-        out_status = "SetGraphOptLevel: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("SetGraphOptLevel: " + ConsumeOrtStatus(ort, st));
     }
 
     const std::wstring wide_model = Utf8ToWide(model_path);
     if (wide_model.empty()) {
-        out_status = "Invalid model path";
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("Invalid model path");
     }
 
     st = ort->CreateSession(runtime_->env, wide_model.c_str(), runtime_->session_opts, &runtime_->session);
     if (st) {
-        out_status = "CreateSession: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("CreateSession: " + ConsumeOrtStatus(ort, st));
     }
 
     st = ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &runtime_->mem_info);
     if (st) {
-        out_status = "CreateCpuMemoryInfo: " + ConsumeOrtStatus(ort, st);
-        DestroyRuntimeLocked();
-        return false;
+        return fail_ort("CreateCpuMemoryInfo: " + ConsumeOrtStatus(ort, st));
     }
 
     runtime_->obs_buf.assign(kObsLen, 0.0f);
     ready_.store(true, std::memory_order_release);
-    out_status = "Ready (Mortal-S42, " + std::to_string(threads) + "T)";
+    if (sp_ready_.load(std::memory_order_acquire)) {
+        out_status = "Ready (Mortal-S42 + SP, " + std::to_string(threads) + "T)";
+    } else {
+        out_status = "Ready (Mortal-S42, " + std::to_string(threads) + "T)";
+    }
     return true;
 }
 
 void MortalEngine::DestroyRuntimeLocked() {
     ready_.store(false, std::memory_order_release);
+    bridge_ready_.store(false, std::memory_order_release);
+    sp_ready_.store(false, std::memory_order_release);
 
     if (runtime_) {
         if (runtime_->handle && runtime_->bridge.destroy) {
@@ -587,6 +917,17 @@ bool MortalEngine::InitSync(const std::string& runtime_dir, int num_threads, std
     return ok;
 }
 
+bool MortalEngine::InitBridgeOnlySync(const std::string& runtime_dir, std::string& out_status) {
+    Shutdown();
+    std::lock_guard<std::mutex> rt_lock(runtime_mutex_);
+    const bool ok = InitBridgeOnlyLocked(runtime_dir, out_status);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_ = out_status;
+    }
+    return ok;
+}
+
 void MortalEngine::Shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -595,6 +936,7 @@ void MortalEngine::Shutdown() {
         pending_syncs_.clear();
         has_pending_eval_ = false;
         has_result_ = false;
+        result_used_sp_ = false;
     }
     cv_.notify_all();
     if (worker_.joinable()) {
@@ -613,6 +955,14 @@ void MortalEngine::Shutdown() {
 
 bool MortalEngine::IsReady() const {
     return ready_.load(std::memory_order_acquire);
+}
+
+bool MortalEngine::IsBridgeReady() const {
+    return bridge_ready_.load(std::memory_order_acquire);
+}
+
+bool MortalEngine::IsSpReady() const {
+    return sp_ready_.load(std::memory_order_acquire);
 }
 
 std::string MortalEngine::GetStatus() const {
@@ -963,6 +1313,484 @@ bool MortalEngine::EvaluateLocked(const GameState& state,
     return true;
 }
 
+bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
+                                        const AdviceResult& baseline,
+                                        AdviceResult& out_advice,
+                                        double& out_latency_ms,
+                                        std::string& out_note,
+                                        float& out_best_prob,
+                                        bool& out_guard_blocked,
+                                        bool& out_sp_usable) {
+    out_latency_ms = 0.0;
+    out_best_prob = -1.0f;
+    out_guard_blocked = false;
+    out_sp_usable = false;
+
+    if (!sp_ready_.load(std::memory_order_acquire) || !runtime_->bridge.sp_evaluate) {
+        if (out_note.empty()) {
+            out_note = "SP solver not ready";
+        }
+        return false;
+    }
+
+    const auto& human = state.Human();
+    const ObjectiveMode goal = baseline.effective_goal;
+
+    // Guards: never override winning calls, warnings, locked riichi, or active Betaori folds.
+    if (baseline.primary_action == ActionKind::Tsumo ||
+        baseline.primary_action == ActionKind::Ron ||
+        baseline.is_warning) {
+        out_guard_blocked = true;
+        return false;
+    }
+    if (human.turn_mode == 0 &&
+        (human.IsRiichi() || baseline.primary_subtitle.rfind("Fold vs Riichi", 0) == 0)) {
+        out_guard_blocked = true;
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto counts = BuildCounts34(human.hand);
+    const auto visible = ComputeVisibleCounts(state);
+    const auto dora_table = ComputeDoraTable(state.dora_indicators);
+    const auto red_info = CollectSpRedDoraInfo(state, visible, dora_table);
+    const std::string gshort = ObjectiveModeShortName(goal);
+    const std::string gname = ObjectiveModeName(goal);
+
+    if (human.turn_mode == 0) {
+        const bool can_riichi =
+            human.IsClosed() &&
+            !human.IsRiichi() &&
+            !human.IsDeclaringRiichi() &&
+            human.score >= 1000 &&
+            state.wall_remaining >= 4 &&
+            (human.available_actions == 0 || (human.available_actions & ActionMask::kRiichi) != 0);
+
+        const MortalSpRequest req = BuildSpRequest(
+            state,
+            counts,
+            human.melds,
+            visible,
+            red_info.akas_in_hand,
+            red_info.akas_seen,
+            red_info.TotalFuuroDoras(),
+            1,
+            can_riichi ? 1 : 0,
+            goal,
+            -1);
+
+        MortalSpResult res{};
+        char err_buf[kErrBufCap]{};
+        const int32_t rc = runtime_->bridge.sp_evaluate(&req, &res, err_buf, sizeof(err_buf));
+        if (rc != 0) {
+            out_note = std::string("mortal_sp_evaluate failed: ") + (err_buf[0] ? err_buf : "unknown error");
+            return false;
+        }
+
+        out_sp_usable = (res.usable != 0);
+        const uint32_t n = std::min<uint32_t>(res.count, 14);
+        float max_goal_prob = 0.0f;
+        for (uint32_t i = 0; i < n; ++i) {
+            max_goal_prob = std::max(max_goal_prob, res.candidates[i].goal_prob);
+        }
+        out_best_prob = out_sp_usable ? max_goal_prob : 0.0f;
+
+        if (!out_sp_usable || n == 0 || out_best_prob < 0.001f) {
+            return false;
+        }
+
+        out_advice = baseline;
+        if (out_advice.candidates.empty()) {
+            return false;
+        }
+
+        struct RankedCand {
+            DiscardCandidate cand;
+            bool has_sp = false;
+            MortalSpCandidate sp{};
+            double rank_score = -1e9;
+            double base_utility = 0.0;
+        };
+
+        std::vector<RankedCand> ranked;
+        ranked.reserve(out_advice.candidates.size());
+        for (const auto& c : out_advice.candidates) {
+            RankedCand item{};
+            item.cand = c;
+            item.base_utility = c.utility_score;
+            const int sp_idx = FindMatchingSpCandidate(c, res);
+            if (sp_idx >= 0) {
+                item.has_sp = true;
+                item.sp = res.candidates[sp_idx];
+                const double safety_pen = baseline.any_riichi_opponent
+                    ? 0.0015 * static_cast<double>(100 - item.cand.safety.score)
+                    : 0.0;
+                item.rank_score = static_cast<double>(item.sp.goal_prob) - safety_pen;
+                item.cand.reason = "SP " + FormatPct(item.sp.goal_prob) + "% | " + item.cand.reason;
+                item.cand.utility_score = item.rank_score;
+            } else {
+                item.rank_score = 0.0;
+                item.cand.utility_score = 0.0;
+            }
+            if (human.IsDeclaringRiichi() && item.cand.shanten.overall > 0) {
+                item.rank_score = -1e9;
+                item.cand.utility_score = -1e9;
+                item.cand.recommend_riichi = false;
+            }
+            ranked.push_back(std::move(item));
+        }
+
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](const RankedCand& a, const RankedCand& b) {
+                             if (a.rank_score != b.rank_score) return a.rank_score > b.rank_score;
+                             const float aw = a.has_sp ? a.sp.win_prob : 0.0f;
+                             const float bw = b.has_sp ? b.sp.win_prob : 0.0f;
+                             if (aw != bw) return aw > bw;
+                             const float at = a.has_sp ? a.sp.tenpai_prob : 0.0f;
+                             const float bt = b.has_sp ? b.sp.tenpai_prob : 0.0f;
+                             if (at != bt) return at > bt;
+                             return a.base_utility > b.base_utility;
+                         });
+
+        out_advice.candidates.clear();
+        out_advice.candidates.reserve(ranked.size());
+        for (auto& item : ranked) {
+            out_advice.candidates.push_back(std::move(item.cand));
+        }
+
+        auto& best = out_advice.candidates.front();
+        const bool best_has_sp = ranked.front().has_sp;
+        const MortalSpCandidate best_sp = ranked.front().sp;
+
+        const bool want_riichi =
+            !human.IsDeclaringRiichi() &&
+            can_riichi &&
+            best_has_sp &&
+            best.shanten.overall == 0 &&
+            !best.tenpai.is_furiten &&
+            best.tenpai.total_live_waits > 0 &&
+            best_sp.recommend_riichi != 0 &&
+            (goal != ObjectiveMode::FullStraight || best.tenpai.has_ittsu_wait);
+
+        best.recommend_riichi = want_riichi;
+        out_advice.recommended_hand_index = best.hand_index;
+        out_advice.cursor_delta =
+            (best.hand_index >= 0 && state.hovered_hand_idx >= 0) ? (best.hand_index - state.hovered_hand_idx) : 0;
+        out_advice.cursor_on_best = (best.hand_index >= 0 && state.hovered_hand_idx == best.hand_index);
+
+        const std::string tile_name = Tile34ToShortName(best.tile.tile34, best.tile.is_red5);
+        if (want_riichi) {
+            out_advice.primary_action = ActionKind::RiichiDiscard;
+            out_advice.primary_title = "DECLARE RIICHI + DISCARD " + tile_name;
+        } else {
+            out_advice.primary_action = ActionKind::Discard;
+            out_advice.primary_title = "DISCARD " + tile_name;
+        }
+
+        const std::string base_reason = ExtractReasonBody(best.reason);
+        if (best_has_sp &&
+            best.shanten.overall == 0 &&
+            can_riichi &&
+            !want_riichi &&
+            best_sp.goal_prob_dama_hold > best_sp.goal_prob_riichi_now) {
+            out_advice.primary_subtitle =
+                "SP Hold Dama " + FormatPct(best_sp.goal_prob_dama_hold) +
+                "% vs " + FormatPct(best_sp.goal_prob_riichi_now) + "% now | " + base_reason;
+        } else if (want_riichi) {
+            out_advice.primary_subtitle =
+                "SP Riichi " + gshort + " " + FormatPct(best_sp.goal_prob) + "% | " + base_reason;
+        } else if (best_has_sp) {
+            out_advice.primary_subtitle =
+                "SP " + gshort + " " + FormatPct(best_sp.goal_prob) +
+                "% (tenpai " + FormatPct(best_sp.tenpai_prob) + "%) | " + base_reason;
+        }
+
+        if (best.shanten.overall == 0) {
+            out_advice.active_tenpai = best.tenpai;
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        out_latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const std::string ms_str = std::to_string(static_cast<int>(std::round(out_latency_ms)));
+        const std::string best_pct = FormatPct(best_has_sp ? best_sp.goal_prob : out_best_prob);
+        if (goal == ObjectiveMode::FullStraight && !baseline.goal_note.empty()) {
+            out_advice.goal_note = baseline.goal_note + " | SP " + best_pct + "% (" + ms_str + " ms)";
+        } else {
+            out_advice.goal_note = "SP " + gname + " DP (" + best_pct + "%, " + ms_str + " ms)";
+        }
+        return true;
+    }
+
+    if (human.turn_mode == 1) {
+        // Breaking closed hand breaks Riichi+Ippatsu; keep baseline PASS without pivoting.
+        if (goal == ObjectiveMode::RiichiIppatsu) {
+            out_guard_blocked = true;
+            return false;
+        }
+
+        bool has_chi_or_pon = false;
+        for (const auto& opt : baseline.call_options) {
+            if (opt.action_mask == ActionMask::kChi || opt.action_mask == ActionMask::kPon) {
+                has_chi_or_pon = true;
+                break;
+            }
+        }
+        if (!has_chi_or_pon) {
+            out_guard_blocked = true;
+            return false;
+        }
+
+        const bool pass_can_riichi =
+            human.IsClosed() && human.score >= 1000 && state.wall_remaining >= 4;
+        const MortalSpRequest pass_req = BuildSpRequest(
+            state,
+            counts,
+            human.melds,
+            visible,
+            red_info.akas_in_hand,
+            red_info.akas_seen,
+            red_info.TotalFuuroDoras(),
+            0,
+            pass_can_riichi ? 1 : 0,
+            goal,
+            -1);
+
+        MortalSpResult pass_res{};
+        char err_buf[kErrBufCap]{};
+        const int32_t pass_rc = runtime_->bridge.sp_evaluate(&pass_req, &pass_res, err_buf, sizeof(err_buf));
+        if (pass_rc != 0) {
+            out_note = std::string("mortal_sp_evaluate(pass) failed: ") + (err_buf[0] ? err_buf : "unknown error");
+            return false;
+        }
+
+        bool any_usable = (pass_res.usable != 0);
+        const float p_pass = (pass_res.usable != 0 && pass_res.count > 0)
+            ? pass_res.candidates[0].goal_prob
+            : 0.0f;
+
+        out_advice = baseline;
+        int best_call_idx = -1;
+        float best_p_call = 0.0f;
+
+        const int disc_t34 = state.last_discard.tile34;
+        if (!IsValidTile34(disc_t34)) {
+            out_guard_blocked = true;
+            return false;
+        }
+
+        for (size_t i = 0; i < out_advice.call_options.size(); ++i) {
+            const auto& opt = out_advice.call_options[i];
+            if (opt.action_mask != ActionMask::kChi && opt.action_mask != ActionMask::kPon) {
+                continue;
+            }
+            if (baseline.any_riichi_opponent && opt.shanten_after >= 2) {
+                continue;
+            }
+            if (opt.consume_hand_tiles34.size() != 2) {
+                continue;
+            }
+
+            auto after_counts = counts;
+            auto after_melds = human.melds;
+            auto after_hand_red = red_info.hand_red_count;
+            auto after_akas_in_hand = red_info.akas_in_hand;
+            int after_meld_doras = red_info.meld_doras;
+
+            bool valid_consume = true;
+            for (const int ct : opt.consume_hand_tiles34) {
+                if (!IsValidTile34(ct) || after_counts[static_cast<size_t>(ct)] <= 0) {
+                    valid_consume = false;
+                    break;
+                }
+                after_counts[static_cast<size_t>(ct)] -= 1;
+                after_meld_doras += dora_table[static_cast<size_t>(ct)];
+                const int s = Red5SuitForTile34(ct);
+                if (state.red_dora_enabled && s >= 0) {
+                    const size_t su = static_cast<size_t>(s);
+                    if (after_counts[static_cast<size_t>(ct)] < after_hand_red[su]) {
+                        after_hand_red[su] -= 1;
+                        after_meld_doras += 1;
+                        after_akas_in_hand[su] = (after_hand_red[su] >= 1) ? 1 : 0;
+                    }
+                }
+            }
+            if (!valid_consume) {
+                continue;
+            }
+
+            after_meld_doras += dora_table[static_cast<size_t>(disc_t34)];
+            if (state.red_dora_enabled && state.last_discard.is_red5) {
+                after_meld_doras += 1;
+            }
+
+            int extra_hand_red = 0;
+            for (size_t s = 0; s < 3; ++s) {
+                if (after_hand_red[s] > 1) {
+                    extra_hand_red += after_hand_red[s] - 1;
+                }
+            }
+
+            Meld m{};
+            m.is_open = true;
+            if (opt.action_mask == ActionMask::kChi) {
+                m.type = MeldType::Chi;
+                m.base_tile34 = std::min({opt.consume_hand_tiles34[0], opt.consume_hand_tiles34[1], disc_t34});
+            } else {
+                m.type = MeldType::Pon;
+                m.base_tile34 = disc_t34;
+            }
+            after_melds.push_back(std::move(m));
+
+            const MortalSpRequest call_req = BuildSpRequest(
+                state,
+                after_counts,
+                after_melds,
+                visible,
+                after_akas_in_hand,
+                red_info.akas_seen,
+                after_meld_doras + extra_hand_red,
+                1,
+                0,
+                goal,
+                -1);
+
+            MortalSpResult call_res{};
+            err_buf[0] = '\0';
+            const int32_t call_rc = runtime_->bridge.sp_evaluate(&call_req, &call_res, err_buf, sizeof(err_buf));
+            if (call_rc != 0) {
+                continue;
+            }
+
+            if (call_res.usable != 0) {
+                any_usable = true;
+                const uint32_t cn = std::min<uint32_t>(call_res.count, 14);
+                float max_call_p = 0.0f;
+                for (uint32_t j = 0; j < cn; ++j) {
+                    max_call_p = std::max(max_call_p, call_res.candidates[j].goal_prob);
+                }
+                if (best_call_idx < 0 || max_call_p > best_p_call) {
+                    best_p_call = max_call_p;
+                    best_call_idx = static_cast<int>(i);
+                }
+            }
+        }
+
+        out_sp_usable = any_usable;
+        out_best_prob = any_usable ? std::max(p_pass, best_p_call) : 0.0f;
+        if (!any_usable || out_best_prob < 0.001f) {
+            return false;
+        }
+
+        const bool take_call = (best_call_idx >= 0) && (best_p_call > p_pass * 1.15f) && (best_p_call >= 0.03f);
+        ClearRecommended(out_advice.call_options);
+        if (take_call) {
+            auto& chosen = out_advice.call_options[static_cast<size_t>(best_call_idx)];
+            chosen.recommended = true;
+            out_advice.primary_action = (chosen.action_mask == ActionMask::kChi) ? ActionKind::Chi : ActionKind::Pon;
+            out_advice.primary_title = chosen.label;
+            out_advice.primary_subtitle =
+                "SP " + gshort + " " + FormatPct(best_p_call) + "% vs " + FormatPct(p_pass) + "% pass";
+        } else {
+            for (auto& opt : out_advice.call_options) {
+                if (opt.action_mask == ActionMask::kPass) {
+                    opt.recommended = true;
+                    break;
+                }
+            }
+            out_advice.primary_action = ActionKind::Pass;
+            out_advice.primary_title = "PASS";
+            if (human.IsClosed()) {
+                out_advice.primary_subtitle =
+                    "SP Keep closed (" + FormatPct(p_pass) + "% vs " + FormatPct(best_p_call) + "% open)";
+            } else {
+                out_advice.primary_subtitle =
+                    "SP Pass (" + FormatPct(p_pass) + "% vs " + FormatPct(best_p_call) + "% call)";
+            }
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        out_latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const std::string ms_str = std::to_string(static_cast<int>(std::round(out_latency_ms)));
+        const std::string best_pct = FormatPct(out_best_prob);
+        if (goal == ObjectiveMode::FullStraight && !baseline.goal_note.empty()) {
+            out_advice.goal_note = baseline.goal_note + " | SP " + best_pct + "% (" + ms_str + " ms)";
+        } else {
+            out_advice.goal_note = "SP " + gname + " DP (" + best_pct + "%, " + ms_str + " ms)";
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool MortalEngine::EvaluateUnifiedLocked(const GameState& state,
+                                         const AdviceResult& baseline,
+                                         const CompletionFlags& completion,
+                                         bool use_mortal_ai,
+                                         bool use_sp_goal_solver,
+                                         AdviceResult& out_advice,
+                                         double& out_latency_ms,
+                                         std::string& out_note,
+                                         bool& out_used_sp) {
+    out_used_sp = false;
+    out_latency_ms = 0.0;
+    if (!baseline.valid || state.Human().turn_mode == 2) {
+        return false;
+    }
+
+    if (baseline.effective_goal == ObjectiveMode::WinFast) {
+        if (use_mortal_ai && ready_.load(std::memory_order_acquire)) {
+            return EvaluateLocked(state, baseline, out_advice, out_latency_ms, out_note);
+        }
+        return false;
+    }
+
+    if (!use_sp_goal_solver || !sp_ready_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    float best_prob = -1.0f;
+    bool guard_blocked = false;
+    bool sp_usable = false;
+    const bool sp_ok = EvaluateSpGoalLocked(
+        state, baseline, out_advice, out_latency_ms, out_note, best_prob, guard_blocked, sp_usable);
+
+    if (guard_blocked) {
+        return false;
+    }
+
+    const bool had_error = (!sp_ok && best_prob < 0.0f);
+    if (!had_error && baseline.requested_goal == ObjectiveMode::Auto) {
+        const float threshold = GoalAutoPivotThreshold(baseline.effective_goal);
+        const bool should_pivot =
+            (sp_usable && best_prob < threshold) ||
+            (!sp_usable && best_prob == 0.0f && state.wall_remaining <= 28);
+        if (should_pivot) {
+            const std::string pct_str = FormatPct(std::max(0.0f, best_prob));
+            const char* gshort = ObjectiveModeShortName(baseline.effective_goal);
+            AdviceResult winfast_base = EvaluateGameState(state, ObjectiveMode::WinFast, completion);
+            if (use_mortal_ai && ready_.load(std::memory_order_acquire) &&
+                EvaluateLocked(state, winfast_base, out_advice, out_latency_ms, out_note)) {
+                out_advice.effective_goal = ObjectiveMode::WinFast;
+                out_advice.goal_note = std::string("Auto -> Mortal-S42 (") + gshort + " " + pct_str + "% < min)";
+                out_used_sp = false;
+                return true;
+            }
+            out_advice = std::move(winfast_base);
+            out_advice.effective_goal = ObjectiveMode::WinFast;
+            out_advice.goal_note = std::string("Auto -> Win Fast (") + gshort + " " + pct_str + "% < min)";
+            out_used_sp = false;
+            return true;
+        }
+    }
+
+    if (sp_ok) {
+        out_used_sp = true;
+        return true;
+    }
+    return false;
+}
+
 bool MortalEngine::SyncAndEvaluate(const MjaiTracker::UpdateOutput& mjai_update,
                                    const GameState& state,
                                    const AdviceResult& baseline,
@@ -985,6 +1813,33 @@ bool MortalEngine::SyncAndEvaluate(const MjaiTracker::UpdateOutput& mjai_update,
     }
 
     return EvaluateLocked(state, baseline, out_advice, out_latency_ms, out_note);
+}
+
+bool MortalEngine::EvaluateGoalSync(const MjaiTracker::UpdateOutput& mjai_update,
+                                    const GameState& state,
+                                    const AdviceResult& baseline,
+                                    const CompletionFlags& completion,
+                                    bool use_mortal_ai,
+                                    bool use_sp_goal_solver,
+                                    AdviceResult& out_advice,
+                                    double& out_latency_ms,
+                                    std::string& out_note,
+                                    bool& out_used_sp) {
+    out_latency_ms = 0.0;
+    out_note.clear();
+    out_used_sp = false;
+
+    std::lock_guard<std::mutex> rt_lock(runtime_mutex_);
+    PendingSync sync;
+    sync.round_reset = mjai_update.round_reset;
+    sync.synced = mjai_update.synced;
+    sync.player_id = mjai_update.player_id;
+    sync.events = mjai_update.events;
+    ApplySyncLocked(sync, out_note);
+
+    return EvaluateUnifiedLocked(
+        state, baseline, completion, use_mortal_ai, use_sp_goal_solver,
+        out_advice, out_latency_ms, out_note, out_used_sp);
 }
 
 void MortalEngine::EnsureWorkerStartedLocked() {
@@ -1026,7 +1881,10 @@ void MortalEngine::SubmitSyncOnly(const MjaiTracker::UpdateOutput& mjai_update) 
 void MortalEngine::SubmitEvaluation(uint64_t fingerprint,
                                     const MjaiTracker::UpdateOutput& mjai_update,
                                     const GameState& state,
-                                    const AdviceResult& baseline) {
+                                    const AdviceResult& baseline,
+                                    const CompletionFlags& completion,
+                                    bool use_mortal_ai,
+                                    bool use_sp_goal_solver) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (mjai_update.round_reset || !mjai_update.events.empty() || !mjai_update.synced) {
@@ -1042,6 +1900,9 @@ void MortalEngine::SubmitEvaluation(uint64_t fingerprint,
         pending_fp_ = fingerprint;
         pending_state_ = state;
         pending_baseline_ = baseline;
+        pending_completion_ = completion;
+        pending_use_mortal_ = use_mortal_ai;
+        pending_use_sp_ = use_sp_goal_solver;
         EnsureWorkerStartedLocked();
     }
     cv_.notify_one();
@@ -1050,7 +1911,8 @@ void MortalEngine::SubmitEvaluation(uint64_t fingerprint,
 bool MortalEngine::TryConsumeResult(uint64_t expected_fingerprint,
                                     AdviceResult& out_advice,
                                     double& out_latency_ms,
-                                    std::string& out_note) {
+                                    std::string& out_note,
+                                    bool* out_used_sp) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!has_result_ || result_fp_ != expected_fingerprint) {
         return false;
@@ -1058,6 +1920,9 @@ bool MortalEngine::TryConsumeResult(uint64_t expected_fingerprint,
     out_advice = std::move(result_advice_);
     out_latency_ms = result_ms_;
     out_note = std::move(result_note_);
+    if (out_used_sp) {
+        *out_used_sp = result_used_sp_;
+    }
     has_result_ = false;
     return true;
 }
@@ -1074,6 +1939,9 @@ void MortalEngine::WorkerLoop() {
         uint64_t eval_fp = 0;
         GameState eval_state{};
         AdviceResult eval_baseline{};
+        CompletionFlags eval_completion{};
+        bool eval_use_mortal = true;
+        bool eval_use_sp = true;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -1097,6 +1965,9 @@ void MortalEngine::WorkerLoop() {
                 eval_fp = pending_fp_;
                 eval_state = std::move(pending_state_);
                 eval_baseline = std::move(pending_baseline_);
+                eval_completion = pending_completion_;
+                eval_use_mortal = pending_use_mortal_;
+                eval_use_sp = pending_use_sp_;
                 has_pending_eval_ = false;
             }
         }
@@ -1133,10 +2004,13 @@ void MortalEngine::WorkerLoop() {
             AdviceResult advice;
             double latency_ms = 0.0;
             std::string note;
+            bool used_sp = false;
             bool ok = false;
             {
                 std::lock_guard<std::mutex> rt_lock(runtime_mutex_);
-                ok = EvaluateLocked(eval_state, eval_baseline, advice, latency_ms, note);
+                ok = EvaluateUnifiedLocked(eval_state, eval_baseline, eval_completion,
+                                           eval_use_mortal, eval_use_sp,
+                                           advice, latency_ms, note, used_sp);
             }
             if (ok) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -1146,6 +2020,7 @@ void MortalEngine::WorkerLoop() {
                     result_advice_ = std::move(advice);
                     result_ms_ = latency_ms;
                     result_note_ = std::move(note);
+                    result_used_sp_ = used_sp;
                 }
             } else if (!note.empty()) {
                 std::lock_guard<std::mutex> lock(mutex_);

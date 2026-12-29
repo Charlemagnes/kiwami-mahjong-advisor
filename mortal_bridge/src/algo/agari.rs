@@ -73,6 +73,13 @@ pub enum Agari {
     Yakuman(u8),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoalAgariInfo {
+    pub agari: Agari,
+    pub yaku_han: u8,
+    pub has_ittsuu: bool,
+}
+
 #[derive(Debug)]
 pub struct AgariCalculator<'a> {
     /// Must include the winning tile (i.e. must be 3n+2)
@@ -252,6 +259,97 @@ impl AgariCalculator<'_> {
                 han: additional_hans + doras,
             })
         }
+    }
+
+    #[must_use]
+    pub fn eval_for_goal(
+        &self,
+        additional_hans: u8,
+        doras: u8,
+        kuitan_enabled: bool,
+    ) -> Option<GoalAgariInfo> {
+        assert_eq!(
+            self.is_menzen,
+            self.chis.is_empty() && self.pons.is_empty() && self.minkans.is_empty(),
+        );
+
+        if self.is_menzen && shanten::calc_kokushi(self.tehai) == -1 {
+            return Some(GoalAgariInfo {
+                agari: Agari::Yakuman(1),
+                yaku_han: 13,
+                has_ittsuu: false,
+            });
+        }
+
+        let (tile14, key) = get_tile14_and_key(self.tehai);
+        let divs = AGARI_TABLE.get(&key)?;
+
+        let mut best: Option<(Agari, u8, bool)> = None;
+        let mut any_ittsuu = false;
+
+        for div in divs {
+            let w = DivWorker::new(self, &tile14, div);
+            let (base_opt, div_has_ittsuu) = w.search_yakus_for_goal(kuitan_enabled);
+
+            let (agari, yaku_han) = if let Some(base) = base_opt {
+                match base {
+                    Agari::Yakuman(n) => (Agari::Yakuman(n), n.saturating_mul(13)),
+                    Agari::Normal { fu, han } => {
+                        let total_han = han.saturating_add(additional_hans).saturating_add(doras);
+                        let adj_fu = if total_han >= 5 { 0 } else { fu };
+                        (
+                            Agari::Normal {
+                                fu: adj_fu,
+                                han: total_han,
+                            },
+                            han,
+                        )
+                    }
+                }
+            } else if additional_hans > 0 {
+                let total_han = additional_hans.saturating_add(doras);
+                let fu = if total_han >= 5 {
+                    0
+                } else {
+                    w.calc_fu(false)
+                };
+                (
+                    Agari::Normal {
+                        fu,
+                        han: total_han,
+                    },
+                    0,
+                )
+            } else {
+                continue;
+            };
+
+            if div_has_ittsuu {
+                any_ittsuu = true;
+            }
+
+            let is_better = match best {
+                None => true,
+                Some((best_agari, best_yaku_han, best_ittsuu)) => match agari.cmp(&best_agari) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => match yaku_han.cmp(&best_yaku_han) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => div_has_ittsuu && !best_ittsuu,
+                    },
+                },
+            };
+            if is_better {
+                best = Some((agari, yaku_han, div_has_ittsuu));
+            }
+        }
+
+        best.map(|(agari, yaku_han, _)| GoalAgariInfo {
+            agari,
+            yaku_han,
+            has_ittsuu: any_ittsuu,
+        })
     }
 
     fn search_yakus_impl(&self, return_if_any: bool) -> Option<Agari> {
@@ -447,6 +545,301 @@ impl<'a> DivWorker<'a> {
         }
 
         ((fu - 1) / 10 + 1) * 10
+    }
+
+    fn search_yakus_for_goal(&self, kuitan_enabled: bool) -> (Option<Agari>, bool) {
+        let mut han = 0u8;
+        let mut yakuman = 0u8;
+        let mut div_has_ittsuu = false;
+
+        let has_pinfu = self.menzen_shuntsu.len() == 4
+            && !matches_tu8!(self.pair_tile, P | F | C)
+            && self.pair_tile != self.sup.bakaze
+            && self.pair_tile != self.sup.jikaze
+            && self.menzen_shuntsu.iter().any(|&s| {
+                let num = s % 9 + 1;
+                num <= 6 && s == self.sup.winning_tile || num >= 2 && s + 2 == self.sup.winning_tile
+            });
+
+        if has_pinfu {
+            // 平和
+            han += 1;
+        }
+        if self.div.has_chitoi {
+            // 七対子
+            han += 2;
+        }
+        if self.div.has_ryanpeikou {
+            // 二盃口
+            han += 3;
+        }
+        if self.div.has_chuuren {
+            // 九蓮宝燈
+            yakuman += 1;
+        }
+
+        let has_tanyao = if self.sup.is_menzen || kuitan_enabled {
+            if self.div.has_chitoi {
+                self.chitoi_pairs().all(|t| {
+                    let kind = t / 9;
+                    let num = t % 9;
+                    kind < 3 && num > 0 && num < 8
+                })
+            } else {
+                self.all_shuntsu().all(|s| {
+                    let num = s % 9;
+                    num > 0 && num < 6
+                }) && self
+                    .all_kotsu_and_kantsu()
+                    .chain(iter::once(self.pair_tile))
+                    .all(|k| {
+                        let kind = k / 9;
+                        let num = k % 9;
+                        kind < 3 && num > 0 && num < 8
+                    })
+            }
+        } else {
+            false
+        };
+        if has_tanyao {
+            // 断幺九
+            han += 1;
+        }
+
+        let has_toitoi =
+            !self.div.has_chitoi && self.menzen_shuntsu.is_empty() && self.sup.chis.is_empty();
+        if has_toitoi {
+            // 対々和
+            han += 2;
+        }
+
+        let mut isou_kind = None;
+        let mut has_jihai = false;
+        let mut is_chinitsu_or_honitsu = true;
+        let iter_fn = |&m: &u8| {
+            let kind = m / 9;
+            if kind >= 3 {
+                has_jihai = true;
+                return true;
+            }
+            if let Some(prev_kind) = isou_kind {
+                if prev_kind != kind {
+                    is_chinitsu_or_honitsu = false;
+                    return false;
+                }
+            } else {
+                isou_kind = Some(kind);
+            }
+            true
+        };
+        if self.div.has_chitoi {
+            self.chitoi_pairs().take_while(iter_fn).for_each(drop);
+        } else {
+            self.all_mentsu()
+                .chain(iter::once(self.pair_tile))
+                .take_while(iter_fn)
+                .for_each(drop);
+        }
+        if isou_kind.is_none() {
+            // 字一色
+            yakuman += 1;
+        } else if is_chinitsu_or_honitsu {
+            // 混一色, 清一色
+            let n = if has_jihai { 2 } else { 5 } + self.sup.is_menzen as u8;
+            han += n;
+        }
+
+        if !self.div.has_chitoi {
+            // 一盃口
+            if self.div.has_ipeikou {
+                han += 1;
+            } else if !self.sup.ankans.is_empty()
+                && self.sup.is_menzen
+                && self.menzen_shuntsu.len() >= 2
+            {
+                let mut shuntsu_marks = [0_u8; 3];
+                let has_ipeikou = self.menzen_shuntsu.iter().any(|&t| {
+                    let kind = t as usize / 9;
+                    let num = t % 9;
+                    let mark = &mut shuntsu_marks[kind];
+                    if (*mark >> num) & 0b1 == 0b1 {
+                        true
+                    } else {
+                        *mark |= 0b1 << num;
+                        false
+                    }
+                });
+                if has_ipeikou {
+                    han += 1;
+                }
+            }
+
+            // 一気通貫
+            if self.sup.is_menzen && self.div.has_ittsuu {
+                han += 2;
+                div_has_ittsuu = true;
+            } else if self.sup.chis.is_empty() && self.div.has_ittsuu {
+                han += 1;
+                div_has_ittsuu = true;
+            } else if self.menzen_shuntsu.len() + self.sup.chis.len() >= 3 {
+                let mut kinds = [0; 3];
+                for s in self.all_shuntsu() {
+                    let kind = s as usize / 9;
+                    let num = s % 9;
+                    match num {
+                        0 => kinds[kind] |= 0b001,
+                        3 => kinds[kind] |= 0b010,
+                        6 => kinds[kind] |= 0b100,
+                        _ => (),
+                    };
+                }
+                if kinds.contains(&0b111) {
+                    han += 1;
+                    div_has_ittsuu = true;
+                }
+            }
+
+            let mut s_counter = [0; 9];
+            for s in self.all_shuntsu() {
+                let kind = s / 9;
+                let num = s % 9;
+                s_counter[num as usize] |= 0b1 << kind;
+            }
+            if s_counter.contains(&0b111) {
+                // 三色同順
+                let n = if self.sup.is_menzen { 2 } else { 1 };
+                han += n;
+            } else {
+                let mut k_counter = [0; 9];
+                for k in self.all_kotsu_and_kantsu() {
+                    let kind = k / 9;
+                    if kind < 3 {
+                        let num = k % 9;
+                        k_counter[num as usize] |= 1 << kind;
+                    }
+                }
+                if k_counter.contains(&0b111) {
+                    // 三色同刻
+                    han += 2;
+                }
+            }
+
+            let ankous_count = self.sup.ankans.len() + self.menzen_kotsu.len()
+                - self.winning_tile_makes_minkou as usize;
+            match ankous_count {
+                // 四暗刻
+                4 => yakuman += 1,
+                // 三暗刻
+                3 => han += 2,
+                _ => (),
+            };
+
+            let kans_count = self.sup.ankans.len() + self.sup.minkans.len();
+            match kans_count {
+                // 四槓子
+                4 => yakuman += 1,
+                // 三槓子
+                3 => han += 2,
+                _ => (),
+            };
+
+            let has_ryuisou = self
+                .all_kotsu_and_kantsu()
+                .chain(iter::once(self.pair_tile))
+                .all(|k| matches_tu8!(k, 2s | 3s | 4s | 6s | 8s | F))
+                && self.all_shuntsu().all(|s| s == tu8!(2s));
+            if has_ryuisou {
+                // 緑一色
+                yakuman += 1;
+            }
+
+            if !has_tanyao {
+                // 役牌 + 大小三元四喜
+                let mut has_jihai = [false; 7];
+                for k in self.all_kotsu_and_kantsu() {
+                    if k >= 3 * 9 {
+                        has_jihai[k as usize - 3 * 9] = true;
+                    }
+                }
+                if has_jihai[self.sup.bakaze as usize - 3 * 9] {
+                    han += 1;
+                }
+                if has_jihai[self.sup.jikaze as usize - 3 * 9] {
+                    han += 1;
+                }
+
+                let saneins = (4..7).filter(|&i| has_jihai[i]).count() as u8;
+                if saneins > 0 {
+                    han += saneins;
+                    if saneins == 3 {
+                        yakuman += 1;
+                    } else if saneins == 2 && matches_tu8!(self.pair_tile, P | F | C) {
+                        han += 2;
+                    }
+                }
+
+                let winds = (0..4).filter(|&i| has_jihai[i]).count();
+                #[allow(clippy::if_same_then_else)]
+                if winds == 4 {
+                    yakuman += 1;
+                } else if winds == 3 && matches_tu8!(self.pair_tile, E | S | W | N) {
+                    yakuman += 1;
+                }
+            }
+        }
+
+        if !has_tanyao {
+            let mut has_jihai = false;
+            let is_yaokyuu = |k| {
+                let kind = k / 9;
+                if kind >= 3 {
+                    has_jihai = true;
+                    true
+                } else {
+                    let num = k % 9;
+                    num == 0 || num == 8
+                }
+            };
+            let is_junchan_or_chanta_or_chinroutou_or_honroutou = if self.div.has_chitoi {
+                self.chitoi_pairs().all(is_yaokyuu)
+            } else {
+                self.all_kotsu_and_kantsu()
+                    .chain(iter::once(self.pair_tile))
+                    .all(is_yaokyuu)
+            };
+            if is_junchan_or_chanta_or_chinroutou_or_honroutou {
+                if self.div.has_chitoi || has_toitoi {
+                    if has_jihai {
+                        han += 2;
+                    } else {
+                        yakuman += 1;
+                    }
+                } else {
+                    let is_junchan_or_chanta = self.all_shuntsu().all(|s| {
+                        let num = s % 9;
+                        num == 0 || num == 6
+                    });
+                    if is_junchan_or_chanta {
+                        let n = if has_jihai { 1 } else { 2 } + self.sup.is_menzen as u8;
+                        han += n;
+                    }
+                }
+            }
+        }
+
+        let agari = if yakuman > 0 {
+            Some(Agari::Yakuman(yakuman))
+        } else if han > 0 {
+            let fu = if han >= 5 {
+                0
+            } else {
+                self.calc_fu(has_pinfu)
+            };
+            Some(Agari::Normal { fu, han })
+        } else {
+            None
+        };
+        (agari, div_has_ittsuu)
     }
 
     fn search_yakus<const RETURN_IF_ANY: bool>(&self) -> Option<Agari> {

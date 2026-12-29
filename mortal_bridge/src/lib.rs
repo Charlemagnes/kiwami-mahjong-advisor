@@ -17,9 +17,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 
+use crate::algo::sp::{GoalCalcInput, GoalObjective, InitState, calc_goal};
 use crate::consts::{ACTION_SPACE, obs_shape};
 use crate::mjai::Event;
 use crate::state::PlayerState;
+use crate::tile::Tile;
 
 const OBS_V4_SHAPE: (usize, usize) = obs_shape(4);
 const OBS_V4_LEN: usize = OBS_V4_SHAPE.0 * OBS_V4_SHAPE.1; // 1012 * 34 = 34408
@@ -328,6 +330,250 @@ pub extern "C" fn mortal_state_brief_info(
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MortalSpRequest {
+    pub tehai: [u8; 34],
+    pub akas_in_hand: [u8; 3],
+    pub tiles_seen: [u8; 34],
+    pub akas_seen: [u8; 3],
+    pub chis: [u8; 4],
+    pub num_chis: u8,
+    pub pons: [u8; 4],
+    pub num_pons: u8,
+    pub minkans: [u8; 4],
+    pub num_minkans: u8,
+    pub ankans: [u8; 4],
+    pub num_ankans: u8,
+    pub dora_indicators: [u8; 5],
+    pub num_dora_indicators: u8,
+    pub bakaze: u8,
+    pub jikaze: u8,
+    pub is_menzen: u8,
+    pub can_riichi: u8,
+    pub is_furiten: u8,
+    pub kuitan_enabled: u8,
+    pub min_han: u8,
+    pub num_doras_in_fuuro: u8,
+    pub can_discard: u8,
+    pub tsumos_left: u8,
+    pub objective: u8,
+    pub ittsu_suit: i8,
+    pub double_riichi_ok: u8,
+    pub haitei_ok: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MortalSpCandidate {
+    pub tile: u8,
+    pub shanten_after: i8,
+    pub shanten_down: u8,
+    pub recommend_riichi: u8,
+    pub goal_prob: f32,
+    pub goal_prob_riichi_now: f32,
+    pub goal_prob_dama_hold: f32,
+    pub win_prob: f32,
+    pub tenpai_prob: f32,
+    pub exp_points: f32,
+    pub num_required_tiles: u8,
+    pub ittsu_suit_used: i8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MortalSpResult {
+    pub count: u32,
+    pub cur_shanten: i8,
+    pub usable: u8,
+    pub best_ittsu_suit: i8,
+    pub _pad: u8,
+    pub candidates: [MortalSpCandidate; 14],
+}
+
+const _: () = assert!(std::mem::size_of::<MortalSpRequest>() == 114);
+const _: () = assert!(std::mem::size_of::<MortalSpCandidate>() == 32);
+const _: () = assert!(std::mem::size_of::<MortalSpResult>() == 456);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mortal_sp_evaluate(
+    req: *const MortalSpRequest,
+    out_res: *mut MortalSpResult,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if req.is_null() {
+        write_cstr("null req", err_buf, err_cap);
+        return -1;
+    }
+    if out_res.is_null() {
+        write_cstr("null out_res", err_buf, err_cap);
+        return -1;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<MortalSpResult, String> {
+        let r = unsafe { &*req };
+
+        let objective = GoalObjective::from_u8(r.objective)
+            .ok_or_else(|| format!("invalid objective: {}", r.objective))?;
+
+        if !(27..=30).contains(&r.bakaze) {
+            return Err(format!("invalid bakaze: {}", r.bakaze));
+        }
+        if !(27..=30).contains(&r.jikaze) {
+            return Err(format!("invalid jikaze: {}", r.jikaze));
+        }
+
+        let num_chis = (r.num_chis as usize).min(4);
+        let num_pons = (r.num_pons as usize).min(4);
+        let num_minkans = (r.num_minkans as usize).min(4);
+        let num_ankans = (r.num_ankans as usize).min(4);
+        let meld_count = num_chis + num_pons + num_minkans + num_ankans;
+        if meld_count > 4 {
+            return Err(format!("too many melds: {meld_count}"));
+        }
+        let tehai_len_div3 = (4 - meld_count) as u8;
+
+        for &t in &r.chis[..num_chis] {
+            if t >= 27 || t % 9 > 6 {
+                return Err(format!("invalid chi tile: {t}"));
+            }
+        }
+        for &t in &r.pons[..num_pons] {
+            if t >= 34 {
+                return Err(format!("invalid pon tile: {t}"));
+            }
+        }
+        for &t in &r.minkans[..num_minkans] {
+            if t >= 34 {
+                return Err(format!("invalid minkan tile: {t}"));
+            }
+        }
+        for &t in &r.ankans[..num_ankans] {
+            if t >= 34 {
+                return Err(format!("invalid ankan tile: {t}"));
+            }
+        }
+
+        let num_dora_inds = (r.num_dora_indicators as usize).min(5);
+        let mut dora_indicators = Vec::with_capacity(num_dora_inds);
+        for &t in &r.dora_indicators[..num_dora_inds] {
+            if t >= 34 {
+                return Err(format!("invalid dora indicator tile: {t}"));
+            }
+            dora_indicators.push(Tile::try_from(t).map_err(|e| format!("invalid dora tile: {e}"))?);
+        }
+
+        let mut tehai = r.tehai;
+        let mut tiles_seen = r.tiles_seen;
+        let mut total_tehai = 0usize;
+        for i in 0..34 {
+            if tehai[i] > 4 {
+                tehai[i] = 4;
+            }
+            total_tehai += tehai[i] as usize;
+            tiles_seen[i] = tiles_seen[i].max(tehai[i]).min(4);
+        }
+
+        let can_discard = r.can_discard != 0;
+        let expected_tehai = tehai_len_div3 as usize * 3 + if can_discard { 2 } else { 1 };
+        if total_tehai != expected_tehai {
+            return Err(format!(
+                "tehai count mismatch: got {total_tehai}, expected {expected_tehai} (melds={meld_count}, can_discard={can_discard})"
+            ));
+        }
+
+        const FIVE_IDXS: [usize; 3] = [4, 13, 22];
+        let mut akas_in_hand = [false; 3];
+        let mut akas_seen = [false; 3];
+        for s in 0..3 {
+            akas_in_hand[s] = r.akas_in_hand[s] != 0 && tehai[FIVE_IDXS[s]] > 0;
+            akas_seen[s] =
+                r.akas_seen[s] != 0 || akas_in_hand[s] || tiles_seen[FIVE_IDXS[s]] >= 4;
+        }
+
+        let is_menzen = r.is_menzen != 0 && num_chis == 0 && num_pons == 0 && num_minkans == 0;
+        let can_riichi = is_menzen && r.can_riichi != 0;
+        let tsumos_left = r.tsumos_left.clamp(1, 17);
+        let min_han = r.min_han.clamp(1, 2);
+
+        let init_state = InitState {
+            tehai,
+            akas_in_hand,
+            tiles_seen,
+            akas_seen,
+        };
+        let input = GoalCalcInput {
+            tehai_len_div3,
+            chis: &r.chis[..num_chis],
+            pons: &r.pons[..num_pons],
+            minkans: &r.minkans[..num_minkans],
+            ankans: &r.ankans[..num_ankans],
+            dora_indicators: &dora_indicators,
+            bakaze: r.bakaze,
+            jikaze: r.jikaze,
+            is_menzen,
+            can_riichi,
+            is_furiten: r.is_furiten != 0,
+            kuitan_enabled: r.kuitan_enabled != 0,
+            min_han,
+            num_doras_in_fuuro: r.num_doras_in_fuuro,
+            objective,
+            ittsu_suit: r.ittsu_suit,
+            double_riichi_ok: r.double_riichi_ok != 0,
+            haitei_ok: r.haitei_ok != 0,
+        };
+
+        let out = calc_goal(&input, init_state, can_discard, tsumos_left);
+        let mut candidates = [MortalSpCandidate::default(); 14];
+        let count = out.candidates.len().min(14);
+        for (dst, src) in candidates.iter_mut().zip(out.candidates.iter().take(count)) {
+            *dst = MortalSpCandidate {
+                tile: src.tile.as_u8(),
+                shanten_after: src.shanten_after,
+                shanten_down: src.shanten_down as u8,
+                recommend_riichi: src.recommend_riichi as u8,
+                goal_prob: src.goal_prob,
+                goal_prob_riichi_now: src.goal_prob_riichi_now,
+                goal_prob_dama_hold: src.goal_prob_dama_hold,
+                win_prob: src.win_prob,
+                tenpai_prob: src.tenpai_prob,
+                exp_points: src.exp_points,
+                num_required_tiles: src.num_required_tiles,
+                ittsu_suit_used: src.ittsu_suit_used,
+                _pad: [0; 2],
+            };
+        }
+
+        Ok(MortalSpResult {
+            count: count as u32,
+            cur_shanten: out.cur_shanten,
+            usable: out.usable as u8,
+            best_ittsu_suit: out.best_ittsu_suit,
+            _pad: 0,
+            candidates,
+        })
+    }));
+
+    match result {
+        Ok(Ok(res)) => {
+            unsafe {
+                *out_res = res;
+            }
+            0
+        }
+        Ok(Err(msg)) => {
+            write_cstr(&msg, err_buf, err_cap);
+            -1
+        }
+        Err(payload) => {
+            write_cstr(&panic_payload_to_string(payload), err_buf, err_cap);
+            -1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +623,12 @@ mod tests {
         assert!(mask[..37].iter().any(|&b| b != 0));
 
         mortal_state_destroy(handle);
+    }
+
+    #[test]
+    fn test_mortal_sp_abi_sizes() {
+        assert_eq!(std::mem::size_of::<MortalSpRequest>(), 114);
+        assert_eq!(std::mem::size_of::<MortalSpCandidate>(), 32);
+        assert_eq!(std::mem::size_of::<MortalSpResult>(), 456);
     }
 }
