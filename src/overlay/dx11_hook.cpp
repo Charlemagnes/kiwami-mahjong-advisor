@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 #include "MinHook.h"
 #include "config.h"
@@ -72,6 +73,9 @@ std::string g_last_logged_title;
 int g_last_logged_rec_idx = -1;
 uint32_t g_last_logged_actions = 0;
 size_t g_last_logged_error_count = 0;
+size_t g_last_warn_count = 0;
+int g_logged_notes_round_key = -1;
+std::unordered_set<std::string> g_logged_notes_this_round;
 
 void ResetSnapshotLogDebounce() {
     g_last_logged_round_key = -1;
@@ -82,6 +86,9 @@ void ResetSnapshotLogDebounce() {
     g_last_logged_rec_idx = -1;
     g_last_logged_actions = 0;
     g_last_logged_error_count = 0;
+    g_logged_notes_this_round.clear();
+    g_logged_notes_round_key = -1;
+    g_last_warn_count = 0;
 }
 
 mj::RawVerifyHint BuildRawVerifyHint(const mem::RawMemoryDebug& dbg) {
@@ -249,10 +256,12 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                         if (g_config.log_snapshots &&
                             (!g_prev_active ||
                              non_cursor_fp != g_last_non_cursor_fp ||
-                             g_last_verify.errors.size() != g_last_error_count)) {
+                             g_last_verify.errors.size() != g_last_error_count ||
+                             g_last_verify.warnings.size() != g_last_warn_count)) {
                             if (g_last_state.IsDealingOrPreDeal() || g_last_state.IsRoundOrMatchOver()) {
                                 g_last_non_cursor_fp = non_cursor_fp;
                                 g_last_error_count = g_last_verify.errors.size();
+                                g_last_warn_count = g_last_verify.warnings.size();
                             } else {
                                 const int cur_round_key = (g_last_state.round_wind << 16) |
                                                           (g_last_state.kyoku << 8) |
@@ -271,6 +280,9 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                                     (g_last_verify.errors.size() == g_last_logged_error_count);
 
                                 if (!transient_riichi_clear) {
+                                    const bool has_new_warning =
+                                        !g_last_verify.warnings.empty() &&
+                                        (g_last_verify.warnings.size() != g_last_warn_count);
                                     const std::string summary =
                                         mj::FormatVerifySummaryLine(g_last_state, g_cached_advice, g_last_verify);
                                     if (g_last_verify.ok) {
@@ -284,13 +296,19 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                                     for (const auto& warn : g_last_verify.warnings) {
                                         LogWarn("  [VERIFY WARN] %s", warn.c_str());
                                     }
+                                    if (cur_round_key != g_logged_notes_round_key) {
+                                        g_logged_notes_this_round.clear();
+                                        g_logged_notes_round_key = cur_round_key;
+                                    }
                                     for (const auto& note : g_last_verify.notes) {
-                                        LogInfo("  [VERIFY NOTE] %s", note.c_str());
+                                        if (g_logged_notes_this_round.insert(note).second) {
+                                            LogInfo("  [VERIFY NOTE] %s", note.c_str());
+                                        }
                                     }
 
                                     if (cur_round_key != g_last_dumped_round_key ||
                                         !g_last_verify.ok ||
-                                        !g_last_verify.notes.empty()) {
+                                        has_new_warning) {
                                         const std::string snap_path =
                                             GetModuleDirectory() + "\\KiwamiMahjongAdvisor_snapshots.jsonl";
                                         const std::string json =
@@ -313,6 +331,7 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
 
                                 g_last_non_cursor_fp = non_cursor_fp;
                                 g_last_error_count = g_last_verify.errors.size();
+                                g_last_warn_count = g_last_verify.warnings.size();
                             }
                         }
 
@@ -324,6 +343,9 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                     g_prev_active = false;
                     g_last_non_cursor_fp = 0;
                     g_last_error_count = 0;
+                    g_last_warn_count = 0;
+                    g_logged_notes_this_round.clear();
+                    g_logged_notes_round_key = -1;
                     ResetSnapshotLogDebounce();
                     g_cache_dirty = true;
                 }
@@ -680,6 +702,9 @@ void ShutdownHook() {
     g_last_non_cursor_fp = 0;
     g_last_dumped_round_key = -1;
     g_last_error_count = 0;
+    g_last_warn_count = 0;
+    g_logged_notes_this_round.clear();
+    g_logged_notes_round_key = -1;
     g_prev_active = false;
     ResetSnapshotLogDebounce();
 

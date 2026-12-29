@@ -1186,6 +1186,81 @@ void TestPonKanDefenseAndMatchOver() {
     }
 }
 
+void TestToitoiAndRonSettlement() {
+    // 1. East 2 H1 #543 exact Toitoi regression ([Pon 9m, Pon 5m] + [4m 8m 8m 8m 1s 3p 4p 5p]).
+    {
+        auto st = MakeBaseGameState("4m8m8m8m1s3p4p5p");
+        st.Human().seat_wind = 2;
+        st.round_wind = 0;
+        st.Human().riichi_state = 1;
+        st.Human().melds = {MakePonMeld(8), MakePonMeld(4)};
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv.candidates.empty());
+        const int best = adv.candidates.front().tile.tile34;
+        CHECK(best != 7);
+        CHECK(best != 3);
+        CHECK(best != 18);
+        CHECK(best >= 11 && best <= 13);
+        CHECK(adv.primary_subtitle.find("Toitoi") != std::string::npos);
+    }
+
+    // 2. East 2 H1 #505 exact Toitoi + Yakuhai backup regression
+    //    ([Pon 9m] + [3m 4m 5m 5m 8m 8m 8m 3p 4p 5p 1z]).
+    {
+        auto st = MakeBaseGameState("3m4m5m5m8m8m8m3p4p5p1z");
+        st.Human().seat_wind = 2;
+        st.round_wind = 0;
+        st.Human().riichi_state = 1;
+        st.Human().melds = {MakePonMeld(8)};
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv.candidates.empty());
+        const int best = adv.candidates.front().tile.tile34;
+        CHECK(best != 27);
+        CHECK(best != 7);
+        CHECK(best != 4);
+    }
+
+    // 3. Open hand with a Chi meld cannot pivot to Toitoi (HasChiMeld guard).
+    {
+        auto st = MakeBaseGameState("4m8m8m8m1s77z9p");
+        st.Human().melds = {MakeChiMeld(10), MakePonMeld(8)};
+        st.Human().riichi_state = 1;
+        st.Human().seat_wind = 2;
+        st.round_wind = 0;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Discard);
+        CHECK(!adv.candidates.empty());
+        CHECK(adv.candidates.front().tile.tile34 != 33);
+        CHECK(adv.primary_subtitle.find("Toitoi") == std::string::npos);
+    }
+
+    // 4. Transient Ron-animation score-sum settlement (East 3 H2 #609).
+    {
+        auto st = MakeValid4PlayerLiveState();
+        st.Human().turn_mode = 2;
+        st.Human().available_actions = 0x4000u;
+        st.riichi_sticks = 0;
+        st.players[0].score = 26000;
+        st.players[1].score = 23000;
+        st.players[2].score = 22000;
+        st.players[3].score = 27000;
+        const mj::TileInstance win_tile = st.players[0].hand.back();
+        st.last_discard = win_tile;
+        st.players[2].discards.push_back(win_tile);
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        const auto report = mj::VerifyLiveState(st, adv);
+        CHECK(report.ok);
+        CHECK(report.errors.empty());
+        CHECK(report.warnings.empty());
+        CHECK(!report.notes.empty());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1201,6 +1276,7 @@ int main() {
     TestOpenHandZeroYakuPrevention();
     TestLiveVerifierImprovements();
     TestPonKanDefenseAndMatchOver();
+    TestToitoiAndRonSettlement();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "

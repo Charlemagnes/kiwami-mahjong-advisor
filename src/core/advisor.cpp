@@ -308,6 +308,29 @@ int CountTriplets(const std::array<int, kNumTileTypes>& counts,
     return count;
 }
 
+bool HasChiMeld(const std::vector<Meld>& melds) {
+    for (const auto& m : melds) {
+        if (m.type == MeldType::Chi) return true;
+    }
+    return false;
+}
+
+int CalcToitoiShanten(const std::array<int, kNumTileTypes>& counts,
+                      const std::vector<Meld>& melds) {
+    if (HasChiMeld(melds)) return kImpossibleShanten;
+    int triplets = static_cast<int>(melds.size());
+    int pairs = 0;
+    for (int t = 0; t < kNumTileTypes; ++t) {
+        if (counts[t] >= 3) {
+            ++triplets;
+        } else if (counts[t] == 2) {
+            ++pairs;
+        }
+    }
+    const int capped_pairs = std::min(pairs, std::max(0, 5 - triplets));
+    return 8 - 2 * triplets - capped_pairs;
+}
+
 int CountMeldSuits(const std::vector<Meld>& melds) {
     uint8_t mask = 0;
     for (const auto& m : melds) {
@@ -1674,41 +1697,136 @@ AdviceResult EvaluateGameState(const GameState& state,
                 cand.recommend_riichi = false;
             }
 
+            bool used_toitoi_pivot = false;
+            int pivot_toitoi_shanten = kImpossibleShanten;
+            bool used_flush_pivot = false;
+            int pivot_flush_shanten = kImpossibleShanten;
             if (is_open_hand) {
                 if (cand.shanten.overall == 0) {
                     const int valid_yaku_waits = CountValidYakuLiveWaits(cand.tenpai, state.min_han);
                     if (valid_yaku_waits == 0) {
-                        score -= 25000.0;
+                        score -= 60000.0;
                     } else {
                         score += static_cast<double>(valid_yaku_waits) * 120.0;
                     }
                 } else if (!open_has_locked_yaku) {
-                    const bool other_open_yaku =
-                        HasYakuhaiPotential(meta.after_counts, human.melds, human.seat_wind, state.round_wind, remaining_live) ||
-                        (!cand.best_ittsu.dead_suit && cand.best_ittsu.shanten <= 2) ||
-                        cand.best_honitsu_shanten <= 2 ||
-                        cand.best_chinitsu_shanten <= 2 ||
-                        CountTriplets(meta.after_counts, human.melds) >= 2;
-                    if (state.kuitan_enabled && all_melds_simple && !other_open_yaku) {
+                    const bool has_yakuhai_pot = HasYakuhaiPotential(
+                        meta.after_counts, human.melds, human.seat_wind, state.round_wind, remaining_live);
+                    const bool has_ittsu_pot = (!cand.best_ittsu.dead_suit && cand.best_ittsu.shanten <= 2);
+                    const int flush_shanten = std::min(cand.best_honitsu_shanten, cand.best_chinitsu_shanten);
+                    const bool has_flush_pot = (flush_shanten <= 2);
+                    const int toitoi_shanten = CalcToitoiShanten(meta.after_counts, human.melds);
+                    const bool can_tanyao_path = (state.kuitan_enabled && all_melds_simple);
+                    const bool has_strong_non_tanyao =
+                        has_yakuhai_pot || has_ittsu_pot || (toitoi_shanten <= 1) || (flush_shanten <= 1);
+
+                    if (has_yakuhai_pot || has_ittsu_pot) {
+                        // Active Yakuhai or Ittsu path: keep standard score.
+                    } else if (can_tanyao_path && !has_strong_non_tanyao) {
                         const int non_simples = CountNonSimpleTiles(meta.after_counts);
                         if (non_simples == 0) {
                             score += 1500.0;
                         } else {
                             score -= 2500.0 * static_cast<double>(non_simples);
                         }
-                    } else if (!other_open_yaku &&
-                               !(state.kuitan_enabled && CanBeTanyao(meta.after_counts, human.melds))) {
+                    } else if (toitoi_shanten <= 4 || has_flush_pot) {
+                        double best_pivot_score = -1e9;
+                        bool pick_toitoi = false;
+
+                        if (toitoi_shanten <= 4) {
+                            const int live_triplets = CountTriplets(meta.after_counts, human.melds);
+                            int live_pairs = 0;
+                            for (int t = 0; t < kNumTileTypes; ++t) {
+                                if (meta.after_counts[t] == 2) ++live_pairs;
+                            }
+                            int toitoi_ukeire = 0;
+                            for (int t = 0; t < kNumTileTypes; ++t) {
+                                if (meta.after_counts[t] == 2) {
+                                    toitoi_ukeire += remaining_live[t];
+                                } else if (meta.after_counts[t] == 1 && (live_triplets + live_pairs) < 5) {
+                                    toitoi_ukeire += remaining_live[t];
+                                }
+                            }
+                            int live_yakuhai_single = 0;
+                            for (int t = 27; t < kNumTileTypes; ++t) {
+                                if (IsYakuhaiTile(t, human.seat_wind, state.round_wind) &&
+                                    meta.after_counts[t] == 1 && remaining_live[t] >= 2) {
+                                    ++live_yakuhai_single;
+                                }
+                            }
+                            best_pivot_score =
+                                -static_cast<double>(toitoi_shanten) * 10000.0
+                                + static_cast<double>(toitoi_ukeire) * 80.0
+                                + static_cast<double>(live_yakuhai_single) * 400.0
+                                + static_cast<double>(cand.dora_kept) * 120.0
+                                + static_cast<double>(cand.safety.score) * (result.any_riichi_opponent ? 4.0 : 0.5);
+                            pick_toitoi = true;
+                        }
+
+                        if (has_flush_pot) {
+                            const bool pure_flush = (cand.best_chinitsu_shanten < cand.best_honitsu_shanten);
+                            const int flush_suit = FindBestFlush(meta.after_counts, human.melds, pure_flush).first;
+                            int off_suit = 0;
+                            if (flush_suit >= 0 && flush_suit < 3) {
+                                for (int t = 0; t < kNumTileTypes; ++t) {
+                                    if (meta.after_counts[t] <= 0) continue;
+                                    const bool ok = IsSuitTile(t)
+                                                        ? (TileSuit(t) == flush_suit)
+                                                        : !pure_flush;
+                                    if (!ok) off_suit += meta.after_counts[t];
+                                }
+                            }
+                            const double flush_score =
+                                -static_cast<double>(flush_shanten) * 10000.0
+                                - static_cast<double>(off_suit) * 120.0
+                                + static_cast<double>(cand.dora_kept) * 120.0
+                                + static_cast<double>(cand.safety.score) * (result.any_riichi_opponent ? 4.0 : 0.5);
+                            if (flush_score > best_pivot_score) {
+                                best_pivot_score = flush_score;
+                                pick_toitoi = false;
+                            }
+                        }
+
+                        score = best_pivot_score;
+                        if (pick_toitoi) {
+                            used_toitoi_pivot = true;
+                            pivot_toitoi_shanten = toitoi_shanten;
+                        } else {
+                            used_flush_pivot = true;
+                            pivot_flush_shanten = flush_shanten;
+                        }
+                    } else if (!(state.kuitan_enabled && CanBeTanyao(meta.after_counts, human.melds))) {
+                        int live_yakuhai_single = 0;
+                        for (int t = 27; t < kNumTileTypes; ++t) {
+                            if (IsYakuhaiTile(t, human.seat_wind, state.round_wind) &&
+                                meta.after_counts[t] == 1 && remaining_live[t] >= 2) {
+                                ++live_yakuhai_single;
+                            }
+                        }
                         score -= 15000.0;
+                        score += static_cast<double>(live_yakuhai_single) * 1000.0;
                     }
                 }
             }
 
             if (meta.disc_red > 0) score -= 2.0; // extra guard against throwing red 5
             cand.utility_score = score;
-            cand.reason = BuildDiscardReason(
-                scoring_goal, cand, meta.ittsu_ukeire,
-                result.any_riichi_opponent, ittsu_dead_fallback,
-                is_open_hand, state.min_han);
+            if (used_toitoi_pivot) {
+                cand.reason = "Pivot to Toitoi (" + std::to_string(pivot_toitoi_shanten) + "-sh)";
+                if (result.any_riichi_opponent && !cand.safety.reason.empty()) {
+                    cand.reason += " | " + cand.safety.reason;
+                }
+            } else if (used_flush_pivot) {
+                cand.reason = "Pivot to Flush (" + std::to_string(pivot_flush_shanten) + "-sh)";
+                if (result.any_riichi_opponent && !cand.safety.reason.empty()) {
+                    cand.reason += " | " + cand.safety.reason;
+                }
+            } else {
+                cand.reason = BuildDiscardReason(
+                    scoring_goal, cand, meta.ittsu_ukeire,
+                    result.any_riichi_opponent, ittsu_dead_fallback,
+                    is_open_hand, state.min_han);
+            }
         }
 
         std::sort(result.candidates.begin(), result.candidates.end(),

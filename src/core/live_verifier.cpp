@@ -265,6 +265,8 @@ InvariantReport VerifyLiveState(const GameState& state,
         if (ok) ++report.checks_passed;
     }
 
+    bool saw_ron_overlap = false;
+
     // 5. Tile ID uniqueness across [0, 135].
     {
         ++report.checks_run;
@@ -339,6 +341,7 @@ InvariantReport VerifyLiveState(const GameState& state,
                             (d.riichi_or_called_flag ? " (flagged)" : " (unflagged)"));
                     } else if (seen_in_hand[d.kiwami_id] &&
                                (is_round_over || d.kiwami_id == state.last_discard.kiwami_id)) {
+                        saw_ron_overlap = true;
                         report.notes.push_back(
                             "Ron winning tile id=" + std::to_string(d.kiwami_id) +
                             " (" + Tile34ToShortName(d.tile34, d.is_red5) +
@@ -442,7 +445,7 @@ InvariantReport VerifyLiveState(const GameState& state,
             }
         }
         const int64_t total_with_riichi = score_sum + 1000LL * static_cast<int64_t>(state.riichi_sticks);
-        if (!is_round_over) {
+        if (!is_round_over && !saw_ron_overlap) {
             if (total_with_riichi != 100000LL) {
                 report.warnings.push_back("Score sum + riichi sticks != 100000: " +
                                           std::to_string(total_with_riichi));
