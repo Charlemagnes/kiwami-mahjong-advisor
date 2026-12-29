@@ -22,3 +22,8 @@ CMakeUserPresets.json
 imgui.ini
 *.png
 *.bmp
+
+# Mortal runtime & build artifacts
+third_party/mortal_runtime/
+mortal_bridge/target/
+*.onnx

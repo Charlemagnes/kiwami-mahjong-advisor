@@ -118,6 +118,8 @@ bool LoadConfig(Config& cfg, const std::string& path) {
     cfg.default_goal = std::clamp(ReadIntKey("General", "DefaultGoal", cfg.default_goal, p), 0, 5);
     cfg.debug_view = ReadBoolKey("General", "DebugView", cfg.debug_view, p);
     cfg.log_snapshots = ReadBoolKey("General", "LogSnapshots", cfg.log_snapshots, p);
+    cfg.use_mortal_ai = ReadBoolKey("General", "UseMortalAI", cfg.use_mortal_ai, p);
+    cfg.mortal_threads = std::clamp(ReadIntKey("General", "MortalThreads", cfg.mortal_threads, p), 1, 16);
     cfg.toggle_key = ReadIntKey("General", "ToggleKey", cfg.toggle_key, p);
     cfg.goal_key = ReadIntKey("General", "GoalKey", cfg.goal_key, p);
     cfg.debug_key = ReadIntKey("General", "DebugKey", cfg.debug_key, p);
@@ -146,6 +148,8 @@ bool SaveConfig(const Config& cfg, const std::string& path) {
     ok &= WriteIntKey("General", "DefaultGoal", std::clamp(cfg.default_goal, 0, 5), p);
     ok &= WriteBoolKey("General", "DebugView", cfg.debug_view, p);
     ok &= WriteBoolKey("General", "LogSnapshots", cfg.log_snapshots, p);
+    ok &= WriteBoolKey("General", "UseMortalAI", cfg.use_mortal_ai, p);
+    ok &= WriteIntKey("General", "MortalThreads", std::clamp(cfg.mortal_threads, 1, 16), p);
     ok &= WriteHexKey("General", "ToggleKey", cfg.toggle_key, p);
     ok &= WriteHexKey("General", "GoalKey", cfg.goal_key, p);
     ok &= WriteHexKey("General", "DebugKey", cfg.debug_key, p);

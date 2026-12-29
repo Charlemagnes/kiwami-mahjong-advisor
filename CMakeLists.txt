@@ -77,6 +77,8 @@ add_library(mahjong_core STATIC
     src/core/yaku_scorer.cpp
     src/core/advisor.cpp
     src/core/live_verifier.cpp
+    src/core/mjai_tracker.cpp
+    src/core/mortal_engine.cpp
 )
 target_include_directories(mahjong_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(MSVC)
@@ -90,6 +92,15 @@ add_executable(mahjong_tests
 target_link_libraries(mahjong_tests PRIVATE mahjong_core)
 if(MSVC)
     target_compile_options(mahjong_tests PRIVATE /W4 /EHsc /utf-8)
+endif()
+
+# 4b. Mortal AI Integration Test Executable
+add_executable(mortal_tests
+    tests/mortal_tests.cpp
+)
+target_link_libraries(mortal_tests PRIVATE mahjong_core)
+if(MSVC)
+    target_compile_options(mortal_tests PRIVATE /W4 /EHsc /utf-8)
 endif()
 
 # 5. ASI Plugin DLL (KiwamiMahjongAdvisor.asi)

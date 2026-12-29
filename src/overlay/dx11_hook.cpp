@@ -15,6 +15,8 @@
 #include "config.h"
 #include "core/advisor.h"
 #include "core/live_verifier.h"
+#include "core/mjai_tracker.h"
+#include "core/mortal_engine.h"
 #include "core/tiles.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -76,6 +78,13 @@ size_t g_last_logged_error_count = 0;
 size_t g_last_warn_count = 0;
 int g_logged_notes_round_key = -1;
 std::unordered_set<std::string> g_logged_notes_this_round;
+
+mj::MjaiTracker g_mjai_tracker;
+mj::MortalEngine g_mortal_engine;
+uint64_t g_last_mortal_submitted_fp = 0;
+uint64_t g_last_mortal_logged_nc_fp = 0;
+uint64_t g_mortal_applied_nc_fp = 0;
+std::string g_last_mortal_note;
 
 void ResetSnapshotLogDebounce() {
     g_last_logged_round_key = -1;
@@ -241,108 +250,181 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                 mem::ReadGameState(g_last_state, g_last_debug);
 
                 if (g_last_state.active) {
+                    const auto mjai_update = g_mjai_tracker.ProcessState(g_last_state);
                     const uint64_t fp = mj::ComputeStateFingerprint(g_last_state, g_goal, g_config.completion);
+                    const uint64_t cur_nc_fp =
+                        mj::ComputeNonCursorStateFingerprint(g_last_state, g_goal, g_config.completion);
+
+                    if (mjai_update.round_reset) {
+                        g_last_mortal_submitted_fp = 0;
+                        g_last_mortal_logged_nc_fp = 0;
+                        g_mortal_applied_nc_fp = 0;
+                        g_last_mortal_note.clear();
+                    }
+
                     if (g_cache_dirty || fp != g_last_fingerprint) {
-                        g_cached_advice = mj::EvaluateGameState(g_last_state, g_goal, g_config.completion);
-                        g_last_fingerprint = fp;
-                        g_cache_dirty = false;
-
-                        const mj::RawVerifyHint hint = BuildRawVerifyHint(g_last_debug);
-                        g_last_verify = mj::VerifyLiveState(g_last_state, g_cached_advice, &hint);
-
-                        const uint64_t non_cursor_fp =
-                            mj::ComputeNonCursorStateFingerprint(g_last_state, g_goal, g_config.completion);
-
-                        if (g_config.log_snapshots &&
-                            (!g_prev_active ||
-                             non_cursor_fp != g_last_non_cursor_fp ||
-                             g_last_verify.errors.size() != g_last_error_count ||
-                             g_last_verify.warnings.size() != g_last_warn_count)) {
-                            if (g_last_state.IsDealingOrPreDeal() || g_last_state.IsRoundOrMatchOver()) {
-                                g_last_non_cursor_fp = non_cursor_fp;
-                                g_last_error_count = g_last_verify.errors.size();
-                                g_last_warn_count = g_last_verify.warnings.size();
-                            } else {
-                                const int cur_round_key = (g_last_state.round_wind << 16) |
-                                                          (g_last_state.kyoku << 8) |
-                                                          g_last_state.honba;
-                                const auto& human = g_last_state.Human();
-                                const bool riichi_bit_only_cleared =
-                                    ((g_last_logged_actions & mj::ActionMask::kRiichi) != 0) &&
-                                    ((human.available_actions & mj::ActionMask::kRiichi) == 0) &&
-                                    ((g_last_logged_actions & ~mj::ActionMask::kRiichi) == human.available_actions);
-                                const bool transient_riichi_clear =
-                                    (human.turn_mode == 0) &&
-                                    (cur_round_key == g_last_logged_round_key) &&
-                                    (g_last_state.wall_remaining == g_last_logged_wall) &&
-                                    (human.turn_mode == g_last_logged_turn_mode) &&
-                                    (human.hand.size() == g_last_logged_hand_size) &&
-                                    (g_cached_advice.primary_title == g_last_logged_title) &&
-                                    (g_cached_advice.recommended_hand_index == g_last_logged_rec_idx) &&
-                                    riichi_bit_only_cleared &&
-                                    (g_last_verify.errors.size() == g_last_logged_error_count);
-
-                                if (!transient_riichi_clear) {
-                                    const bool has_new_warning =
-                                        !g_last_verify.warnings.empty() &&
-                                        (g_last_verify.warnings.size() != g_last_warn_count);
-                                    const std::string summary =
-                                        mj::FormatVerifySummaryLine(g_last_state, g_cached_advice, g_last_verify);
-                                    if (g_last_verify.ok) {
-                                        LogInfo("%s", summary.c_str());
-                                    } else {
-                                        LogError("%s", summary.c_str());
-                                    }
-                                    for (const auto& err : g_last_verify.errors) {
-                                        LogError("  [VERIFY ERR] %s", err.c_str());
-                                    }
-                                    for (const auto& warn : g_last_verify.warnings) {
-                                        LogWarn("  [VERIFY WARN] %s", warn.c_str());
-                                    }
-                                    if (cur_round_key != g_logged_notes_round_key) {
-                                        g_logged_notes_this_round.clear();
-                                        g_logged_notes_round_key = cur_round_key;
-                                    }
-                                    for (const auto& note : g_last_verify.notes) {
-                                        if (g_logged_notes_this_round.insert(note).second) {
-                                            LogInfo("  [VERIFY NOTE] %s", note.c_str());
-                                        }
-                                    }
-
-                                    if (cur_round_key != g_last_dumped_round_key ||
-                                        !g_last_verify.ok ||
-                                        has_new_warning) {
-                                        const std::string snap_path =
-                                            GetModuleDirectory() + "\\KiwamiMahjongAdvisor_snapshots.jsonl";
-                                        const std::string json =
-                                            mj::FormatSnapshotJson(g_last_state, g_cached_advice, g_last_verify, &hint);
-                                        if (!mj::AppendSnapshotJsonl(snap_path, json)) {
-                                            LogWarn("Failed to append snapshot to %s", snap_path.c_str());
-                                        }
-                                        g_last_dumped_round_key = cur_round_key;
-                                    }
-
-                                    g_last_logged_round_key = cur_round_key;
-                                    g_last_logged_wall = g_last_state.wall_remaining;
-                                    g_last_logged_turn_mode = human.turn_mode;
-                                    g_last_logged_hand_size = human.hand.size();
-                                    g_last_logged_title = g_cached_advice.primary_title;
-                                    g_last_logged_rec_idx = g_cached_advice.recommended_hand_index;
-                                    g_last_logged_actions = human.available_actions;
-                                    g_last_logged_error_count = g_last_verify.errors.size();
-                                }
-
-                                g_last_non_cursor_fp = non_cursor_fp;
-                                g_last_error_count = g_last_verify.errors.size();
-                                g_last_warn_count = g_last_verify.warnings.size();
+                        if (!g_cache_dirty && cur_nc_fp == g_mortal_applied_nc_fp) {
+                            // Only the hovered tile cursor moved; keep the Mortal recommendation.
+                            if (g_cached_advice.recommended_hand_index >= 0) {
+                                g_cached_advice.cursor_delta =
+                                    g_cached_advice.recommended_hand_index - g_last_state.hovered_hand_idx;
+                                g_cached_advice.cursor_on_best =
+                                    (g_last_state.hovered_hand_idx == g_cached_advice.recommended_hand_index);
                             }
-                        }
+                            g_last_fingerprint = fp;
+                        } else {
+                            g_cached_advice = mj::EvaluateGameState(g_last_state, g_goal, g_config.completion);
+                            g_last_fingerprint = fp;
+                            g_cache_dirty = false;
+                            g_mortal_applied_nc_fp = 0;
 
-                        g_prev_active = true;
+                            const mj::RawVerifyHint hint = BuildRawVerifyHint(g_last_debug);
+                            g_last_verify = mj::VerifyLiveState(g_last_state, g_cached_advice, &hint);
+
+                            const uint64_t non_cursor_fp = cur_nc_fp;
+
+                            if (g_config.log_snapshots &&
+                                (!g_prev_active ||
+                                 non_cursor_fp != g_last_non_cursor_fp ||
+                                 g_last_verify.errors.size() != g_last_error_count ||
+                                 g_last_verify.warnings.size() != g_last_warn_count)) {
+                                if (g_last_state.IsDealingOrPreDeal() || g_last_state.IsRoundOrMatchOver()) {
+                                    g_last_non_cursor_fp = non_cursor_fp;
+                                    g_last_error_count = g_last_verify.errors.size();
+                                    g_last_warn_count = g_last_verify.warnings.size();
+                                } else {
+                                    const int cur_round_key = (g_last_state.round_wind << 16) |
+                                                              (g_last_state.kyoku << 8) |
+                                                              g_last_state.honba;
+                                    const auto& human = g_last_state.Human();
+                                    const bool riichi_bit_only_cleared =
+                                        ((g_last_logged_actions & mj::ActionMask::kRiichi) != 0) &&
+                                        ((human.available_actions & mj::ActionMask::kRiichi) == 0) &&
+                                        ((g_last_logged_actions & ~mj::ActionMask::kRiichi) == human.available_actions);
+                                    const bool transient_riichi_clear =
+                                        (human.turn_mode == 0) &&
+                                        (cur_round_key == g_last_logged_round_key) &&
+                                        (g_last_state.wall_remaining == g_last_logged_wall) &&
+                                        (human.turn_mode == g_last_logged_turn_mode) &&
+                                        (human.hand.size() == g_last_logged_hand_size) &&
+                                        (g_cached_advice.primary_title == g_last_logged_title) &&
+                                        (g_cached_advice.recommended_hand_index == g_last_logged_rec_idx) &&
+                                        riichi_bit_only_cleared &&
+                                        (g_last_verify.errors.size() == g_last_logged_error_count);
+
+                                    if (!transient_riichi_clear) {
+                                        const bool has_new_warning =
+                                            !g_last_verify.warnings.empty() &&
+                                            (g_last_verify.warnings.size() != g_last_warn_count);
+                                        const std::string summary =
+                                            mj::FormatVerifySummaryLine(g_last_state, g_cached_advice, g_last_verify);
+                                        if (g_last_verify.ok) {
+                                            LogInfo("%s", summary.c_str());
+                                        } else {
+                                            LogError("%s", summary.c_str());
+                                        }
+                                        for (const auto& err : g_last_verify.errors) {
+                                            LogError("  [VERIFY ERR] %s", err.c_str());
+                                        }
+                                        for (const auto& warn : g_last_verify.warnings) {
+                                            LogWarn("  [VERIFY WARN] %s", warn.c_str());
+                                        }
+                                        if (cur_round_key != g_logged_notes_round_key) {
+                                            g_logged_notes_this_round.clear();
+                                            g_logged_notes_round_key = cur_round_key;
+                                        }
+                                        for (const auto& note : g_last_verify.notes) {
+                                            if (g_logged_notes_this_round.insert(note).second) {
+                                                LogInfo("  [VERIFY NOTE] %s", note.c_str());
+                                            }
+                                        }
+
+                                        if (cur_round_key != g_last_dumped_round_key ||
+                                            !g_last_verify.ok ||
+                                            has_new_warning) {
+                                            const std::string snap_path =
+                                                GetModuleDirectory() + "\\KiwamiMahjongAdvisor_snapshots.jsonl";
+                                            const std::string json =
+                                                mj::FormatSnapshotJson(g_last_state, g_cached_advice, g_last_verify, &hint);
+                                            if (!mj::AppendSnapshotJsonl(snap_path, json)) {
+                                                LogWarn("Failed to append snapshot to %s", snap_path.c_str());
+                                            }
+                                            g_last_dumped_round_key = cur_round_key;
+                                        }
+
+                                        g_last_logged_round_key = cur_round_key;
+                                        g_last_logged_wall = g_last_state.wall_remaining;
+                                        g_last_logged_turn_mode = human.turn_mode;
+                                        g_last_logged_hand_size = human.hand.size();
+                                        g_last_logged_title = g_cached_advice.primary_title;
+                                        g_last_logged_rec_idx = g_cached_advice.recommended_hand_index;
+                                        g_last_logged_actions = human.available_actions;
+                                        g_last_logged_error_count = g_last_verify.errors.size();
+                                    }
+
+                                    g_last_non_cursor_fp = non_cursor_fp;
+                                    g_last_error_count = g_last_verify.errors.size();
+                                    g_last_warn_count = g_last_verify.warnings.size();
+                                }
+                            }
+
+                            g_prev_active = true;
+                        }
+                    }
+
+                    const bool mortal_active_for_goal =
+                        g_config.use_mortal_ai &&
+                        g_mortal_engine.IsReady() &&
+                        g_cached_advice.effective_goal == mj::ObjectiveMode::WinFast &&
+                        !g_last_state.IsDealingOrPreDeal() &&
+                        !g_last_state.IsRoundOrMatchOver() &&
+                        (g_last_state.Human().turn_mode == 0 || g_last_state.Human().turn_mode == 1);
+
+                    if (mortal_active_for_goal &&
+                        (mjai_update.round_reset ||
+                         !mjai_update.events.empty() ||
+                         cur_nc_fp != g_last_mortal_submitted_fp)) {
+                        g_mortal_engine.SubmitEvaluation(cur_nc_fp, mjai_update, g_last_state, g_cached_advice);
+                        g_last_mortal_submitted_fp = cur_nc_fp;
+                    } else if (g_config.use_mortal_ai &&
+                               g_mortal_engine.IsReady() &&
+                               (mjai_update.round_reset || !mjai_update.events.empty())) {
+                        g_mortal_engine.SubmitSyncOnly(mjai_update);
+                    }
+
+                    if (g_config.use_mortal_ai && g_mortal_engine.IsReady()) {
+                        mj::AdviceResult mortal_advice;
+                        double mortal_ms = 0.0;
+                        std::string mortal_note;
+                        if (g_mortal_engine.TryConsumeResult(cur_nc_fp, mortal_advice, mortal_ms, mortal_note)) {
+                            if (mortal_advice.recommended_hand_index >= 0) {
+                                mortal_advice.cursor_delta =
+                                    mortal_advice.recommended_hand_index - g_last_state.hovered_hand_idx;
+                                mortal_advice.cursor_on_best =
+                                    (g_last_state.hovered_hand_idx == mortal_advice.recommended_hand_index);
+                            }
+                            g_cached_advice = std::move(mortal_advice);
+                            g_mortal_applied_nc_fp = cur_nc_fp;
+                            if (cur_nc_fp != g_last_mortal_logged_nc_fp) {
+                                LogInfo("[MORTAL] %s (idx=%d, %.1f ms)",
+                                        g_cached_advice.primary_title.c_str(),
+                                        g_cached_advice.recommended_hand_index,
+                                        mortal_ms);
+                                g_last_mortal_logged_nc_fp = cur_nc_fp;
+                            }
+                        } else if (!mortal_note.empty() && mortal_note != g_last_mortal_note) {
+                            LogWarn("[MORTAL] %s", mortal_note.c_str());
+                            g_last_mortal_note = std::move(mortal_note);
+                        }
                     }
                 } else {
                     g_cached_advice = mj::AdviceResult{};
                     g_last_verify = mj::InvariantReport{};
+                    g_mjai_tracker.Reset();
+                    g_last_mortal_submitted_fp = 0;
+                    g_last_mortal_logged_nc_fp = 0;
+                    g_mortal_applied_nc_fp = 0;
+                    g_last_mortal_note.clear();
                     g_prev_active = false;
                     g_last_non_cursor_fp = 0;
                     g_last_error_count = 0;
@@ -530,6 +612,12 @@ bool InitHook(HMODULE self_module) {
         LogInfo("No existing INI found; saving default config to %s", GetDefaultIniPath().c_str());
         SaveConfig(g_config);
     }
+    if (g_config.use_mortal_ai) {
+        const std::string module_dir = GetModuleDirectory();
+        g_mortal_engine.StartAsyncInit(module_dir, g_config.mortal_threads);
+        LogInfo("Mortal AI background init started (dir=%s, threads=%d)",
+                module_dir.c_str(), g_config.mortal_threads);
+    }
     g_goal = static_cast<mj::ObjectiveMode>(std::clamp(g_config.default_goal, 0, 5));
     g_cache_dirty = true;
 
@@ -699,6 +787,13 @@ void ShutdownHook() {
         g_device->Release();
         g_device = nullptr;
     }
+    g_mortal_engine.Shutdown();
+    g_mjai_tracker.Reset();
+    g_last_mortal_submitted_fp = 0;
+    g_last_mortal_logged_nc_fp = 0;
+    g_mortal_applied_nc_fp = 0;
+    g_last_mortal_note.clear();
+
     g_hwnd = nullptr;
     g_logged_first_frame = false;
     g_last_verify = mj::InvariantReport{};

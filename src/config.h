@@ -9,6 +9,8 @@ struct Config {
     int default_goal = 0; // ObjectiveMode (0..5)
     bool debug_view = false;
     bool log_snapshots = true;
+    bool use_mortal_ai = true;
+    int mortal_threads = 4;
     int toggle_key = 0x77; // F8
     int goal_key = 0x78;   // F9
     int debug_key = 0x79;  // F10
