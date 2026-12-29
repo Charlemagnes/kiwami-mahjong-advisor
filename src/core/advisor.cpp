@@ -478,6 +478,15 @@ std::string FormatPoints(int pts) {
     return std::to_string(pts) + " pts";
 }
 
+std::string FormatFromReady(int shanten) {
+    if (shanten <= 0) return "ready";
+    return std::to_string(shanten) + " from ready";
+}
+
+std::string FormatGoodDraws(int count) {
+    return std::to_string(count) + (count == 1 ? " good draw" : " good draws");
+}
+
 std::string BuildDiscardReason(ObjectiveMode effective_goal,
                                const DiscardCandidate& cand,
                                int ittsu_ukeire,
@@ -512,24 +521,26 @@ std::string BuildDiscardReason(ObjectiveMode effective_goal,
         if (cand.best_ittsu.dead_suit) {
             oss << "Kills Full Straight";
         } else {
-            oss << "Ittsu " << cand.best_ittsu.shanten << "-sh";
-            if (ittsu_ukeire > 0) oss << ", " << ittsu_ukeire << " ittsu outs";
+            oss << "Ittsu " << FormatFromReady(cand.best_ittsu.shanten);
+            if (ittsu_ukeire > 0) {
+                oss << ", " << ittsu_ukeire << (ittsu_ukeire == 1 ? " ittsu draw" : " ittsu draws");
+            }
         }
     } else if (effective_goal == ObjectiveMode::Haneman) {
-        oss << cand.shanten.overall << "-sh, " << cand.dora_kept << " dora";
+        oss << FormatFromReady(cand.shanten.overall) << ", " << cand.dora_kept << " dora";
         if (cand.best_chinitsu_shanten <= 3) {
-            oss << ", Chinitsu " << cand.best_chinitsu_shanten << "-sh";
+            oss << ", Chinitsu " << FormatFromReady(cand.best_chinitsu_shanten);
         } else if (cand.best_honitsu_shanten <= 3) {
-            oss << ", Honitsu " << cand.best_honitsu_shanten << "-sh";
+            oss << ", Honitsu " << FormatFromReady(cand.best_honitsu_shanten);
         }
     } else if (effective_goal == ObjectiveMode::Mangan) {
-        oss << cand.shanten.overall << "-sh, " << cand.dora_kept << " dora, "
-            << cand.ukeire_count << " ukeire";
+        oss << FormatFromReady(cand.shanten.overall) << ", " << cand.dora_kept << " dora, "
+            << FormatGoodDraws(cand.ukeire_count);
         if (cand.best_honitsu_shanten <= 2) {
-            oss << " (Honitsu " << cand.best_honitsu_shanten << "-sh)";
+            oss << " (Honitsu " << FormatFromReady(cand.best_honitsu_shanten) << ")";
         }
     } else {
-        oss << cand.shanten.overall << "-sh, " << cand.ukeire_count << " ukeire";
+        oss << FormatFromReady(cand.shanten.overall) << ", " << FormatGoodDraws(cand.ukeire_count);
         if (cand.dora_kept > 0) {
             oss << ", keeps " << cand.dora_kept << " dora";
         }
@@ -998,7 +1009,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                         chi.recommended = true;
                         chi.reason = "Locks " + std::string(Tile34ToShortName(base + start)) +
                                      "-" + Tile34ToShortName(base + start + 2) +
-                                     " (Ittsu " + std::to_string(m.ittsu_after_suit) + "-sh)";
+                                     " (Ittsu " + FormatFromReady(m.ittsu_after_suit) + ")";
                     }
                 } else if (scoring_goal == ObjectiveMode::Mangan) {
                     const bool improves_value_shape =
@@ -1057,7 +1068,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                         m.shanten_after < result.current_shanten.overall &&
                         !min_han_blocks_single_yaku) {
                         chi.recommended = true;
-                        chi.reason = "Fast open yaku (" + std::to_string(m.shanten_after) + "-sh)";
+                        chi.reason = "Fast open yaku (" + FormatFromReady(m.shanten_after) + ")";
                     } else if (!open_yaku_path) {
                         chi.recommended = false;
                         chi.reason = "No open yaku path";
@@ -1220,16 +1231,16 @@ AdviceResult EvaluateGameState(const GameState& state,
                     pon.reason = "Locks Yakuhai (+1 han)";
                 } else if (have_open_yaku && m.shanten_after < result.current_shanten.overall) {
                     pon.recommended = true;
-                    pon.reason = "Speeds open hand (" + std::to_string(m.shanten_after) + "-sh)";
+                    pon.reason = "Speeds open hand (" + FormatFromReady(m.shanten_after) + ")";
                 } else if (tanyao_pon && !min_han_blocks) {
                     pon.recommended = true;
-                    pon.reason = "Open Tanyao speed (" + std::to_string(m.shanten_after) + "-sh)";
+                    pon.reason = "Open Tanyao speed (" + FormatFromReady(m.shanten_after) + ")";
                 } else if (toitoi_pon) {
                     pon.recommended = true;
-                    pon.reason = "Open Toitoi (" + std::to_string(toitoi_after) + "-sh)";
+                    pon.reason = "Open Toitoi (" + FormatFromReady(toitoi_after) + ")";
                 } else if (honitsu_pon) {
                     pon.recommended = true;
-                    pon.reason = "Open Honitsu (" + std::to_string(m.honitsu_after) + "-sh)";
+                    pon.reason = "Open Honitsu (" + FormatFromReady(m.honitsu_after) + ")";
                 } else {
                     pon.recommended = false;
                     pon.reason = is_yakuhai ? "2-han min — watch yaku"
@@ -1674,7 +1685,7 @@ AdviceResult EvaluateGameState(const GameState& state,
                 if (meta.disc_red > 0) score -= 2.0;
                 cand.utility_score = score;
                 cand.reason = "Fold vs Riichi | " + cand.safety.reason +
-                              " (" + std::to_string(cand.shanten.overall) + "-sh)";
+                              " (" + FormatFromReady(cand.shanten.overall) + ")";
                 continue;
             }
 
@@ -1919,12 +1930,12 @@ AdviceResult EvaluateGameState(const GameState& state,
             if (meta.disc_red > 0) score -= 2.0; // extra guard against throwing red 5
             cand.utility_score = score;
             if (used_toitoi_pivot) {
-                cand.reason = "Pivot to Toitoi (" + std::to_string(pivot_toitoi_shanten) + "-sh)";
+                cand.reason = "Pivot to Toitoi (" + FormatFromReady(pivot_toitoi_shanten) + ")";
                 if (result.any_riichi_opponent && !cand.safety.reason.empty()) {
                     cand.reason += " | " + cand.safety.reason;
                 }
             } else if (used_flush_pivot) {
-                cand.reason = "Pivot to Flush (" + std::to_string(pivot_flush_shanten) + "-sh)";
+                cand.reason = "Pivot to Flush (" + FormatFromReady(pivot_flush_shanten) + ")";
                 if (result.any_riichi_opponent && !cand.safety.reason.empty()) {
                     cand.reason += " | " + cand.safety.reason;
                 }
@@ -2058,7 +2069,7 @@ AdviceResult EvaluateGameState(const GameState& state,
             }
         }
     } else if (result.current_shanten.overall >= 0 && result.current_shanten.overall < kImpossibleShanten) {
-        result.primary_title = "WAIT (" + std::to_string(result.current_shanten.overall) + "-shanten)";
+        result.primary_title = "WAIT (" + FormatFromReady(result.current_shanten.overall) + ")";
         result.primary_subtitle = result.goal_note;
     } else {
         result.primary_title = "WAIT";
