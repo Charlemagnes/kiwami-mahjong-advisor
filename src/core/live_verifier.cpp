@@ -1,4 +1,5 @@
 #include "core/live_verifier.h"
+#include "core/shanten.h"
 
 #include <algorithm>
 #include <array>
@@ -512,6 +513,33 @@ uint64_t ComputeNonCursorStateFingerprint(const GameState& state,
                                           const CompletionFlags& completion) {
     GameState copy = state;
     copy.hovered_hand_idx = -1;
+    if (copy.human_seat >= 0 && copy.human_seat < 4) {
+        const PlayerState& human = copy.players[copy.human_seat];
+        constexpr uint32_t kRelevantActionMask =
+            ActionMask::kPass | ActionMask::kChi | ActionMask::kPon | ActionMask::kKan |
+            ActionMask::kRiichi | ActionMask::kRon | ActionMask::kTsumo |
+            ActionMask::kMatchEnd | ActionMask::kNineTerm | ActionMask::kRoundEnd; // 0x077F
+        uint32_t masked = human.available_actions & kRelevantActionMask;
+        if ((masked & ActionMask::kRiichi) != 0) {
+            const bool riichi_possible =
+                (human.turn_mode == 0) &&
+                human.IsClosed() &&
+                !human.IsRiichi() &&
+                !human.IsDeclaringRiichi() &&
+                (human.score >= 1000) &&
+                (copy.wall_remaining >= 4) &&
+                !human.hand.empty();
+            if (!riichi_possible) {
+                masked &= ~ActionMask::kRiichi;
+            } else {
+                const int sh = CalcShanten(BuildCounts34(human.hand), human.OpenMeldCount()).overall;
+                if (sh > 0) {
+                    masked &= ~ActionMask::kRiichi;
+                }
+            }
+        }
+        copy.players[copy.human_seat].available_actions = masked;
+    }
     return ComputeStateFingerprint(copy, requested_goal, completion);
 }
 

@@ -1375,6 +1375,86 @@ void TestEfficiencyToitoiPonAndRiichi() {
     }
 }
 
+void TestNonCursorFingerprintNormalization() {
+    const auto goal = mj::ObjectiveMode::WinFast;
+    const auto comp = NoGoals();
+
+    // 1. Closed 2-shanten hand: spurious kRiichi (0x0010) vs 0x0000 match.
+    {
+        auto st_a = MakeBaseGameState("123m456p78s135m9p24z");
+        st_a.Human().turn_mode = 0;
+        st_a.Human().score = 25000;
+        st_a.wall_remaining = 50;
+        EXPECT_EQ(mj::CalcShanten(mj::BuildCounts34(st_a.Human().hand), 0).overall, 2);
+        auto st_b = st_a;
+        st_a.Human().available_actions = mj::ActionMask::kRiichi;
+        st_b.Human().available_actions = 0x0000u;
+        EXPECT_EQ(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp),
+                  mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+
+    // 2. Open hand (1 open Chi meld): spurious kRiichi (0x0010) vs 0x0000 match.
+    {
+        auto st_a = MakeBaseGameState("456m789p23s55z9p");
+        st_a.Human().melds.push_back(MakeChiMeld(0));
+        st_a.Human().turn_mode = 0;
+        st_a.Human().score = 25000;
+        st_a.wall_remaining = 50;
+        auto st_b = st_a;
+        st_a.Human().available_actions = mj::ActionMask::kRiichi;
+        st_b.Human().available_actions = 0x0000u;
+        EXPECT_EQ(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp),
+                  mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+
+    // 3. Tsumo high-bit flicker: 0x40040 vs 0x0040 match.
+    {
+        auto st_a = MakeBaseGameState("123m456m789p234s44z");
+        st_a.Human().turn_mode = 0;
+        auto st_b = st_a;
+        st_a.Human().available_actions = 0x40040u;
+        st_b.Human().available_actions = 0x0040u;
+        EXPECT_EQ(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp),
+                  mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+
+    // 4. Wait-mode high-bit flicker: 0x4000 vs 0x8000 match.
+    {
+        auto st_a = MakeBaseGameState("123m456m789p23s44z");
+        st_a.Human().turn_mode = 2;
+        auto st_b = st_a;
+        st_a.Human().available_actions = 0x4000u;
+        st_b.Human().available_actions = 0x8000u;
+        EXPECT_EQ(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp),
+                  mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+
+    // 5. Genuine closed tenpai: kRiichi (0x0010) vs 0x0000 differ.
+    {
+        auto st_a = MakeBaseGameState("123m456m789p23s44z9p");
+        st_a.Human().turn_mode = 0;
+        st_a.Human().score = 25000;
+        st_a.wall_remaining = 40;
+        EXPECT_EQ(mj::CalcShanten(mj::BuildCounts34(st_a.Human().hand), 0).overall, 0);
+        auto st_b = st_a;
+        st_a.Human().available_actions = mj::ActionMask::kRiichi;
+        st_b.Human().available_actions = 0x0000u;
+        CHECK(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp) !=
+              mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+
+    // 6. Distinct real call flags: kPass | kChi vs kPass | kPon differ.
+    {
+        auto st_a = MakeBaseGameState("123m456m789p23s44z");
+        st_a.Human().turn_mode = 1;
+        auto st_b = st_a;
+        st_a.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kChi;
+        st_b.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        CHECK(mj::ComputeNonCursorStateFingerprint(st_a, goal, comp) !=
+              mj::ComputeNonCursorStateFingerprint(st_b, goal, comp));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1392,6 +1472,7 @@ int main() {
     TestPonKanDefenseAndMatchOver();
     TestToitoiAndRonSettlement();
     TestEfficiencyToitoiPonAndRiichi();
+    TestNonCursorFingerprintNormalization();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "
