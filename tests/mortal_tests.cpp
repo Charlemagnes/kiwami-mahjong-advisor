@@ -472,6 +472,238 @@ void TestMjaiTracker() {
         CHECK(tracker.IsSynced());
         CHECK(ContainsEventType(out, "start_kyoku"));
     }
+
+    // 6. Kiwami Kakan encoded as MeldType::Daiminkan (4 tiles) for both human and opponent
+    {
+        TileAllocator alloc;
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 70);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        // Human: 123m 456p 789s 12z 66z (pair of Gr / F = tile34 32)
+        st.Human().hand = alloc.AllocNotation("123m456p789s12z66z");
+        for (int opp = 1; opp < 4; ++opp) {
+            st.players[static_cast<size_t>(opp)].hand.resize(13);
+        }
+        auto out = tracker.ProcessState(st);
+        CHECK(out.synced);
+        CHECK(ContainsEventType(out, "start_kyoku"));
+
+        // Human draws 1s -> discards 1s
+        const auto h_draw1 = alloc.Alloc(18);
+        st.wall_remaining = 69;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(h_draw1);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        RemoveOneByKiwamiId(st.Human().hand, h_draw1.kiwami_id);
+        st.Human().discards.push_back(h_draw1);
+        st.last_discard = h_draw1;
+        st.current_turn_seat = 1;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "dahai"));
+
+        // Opponent 1 draws and discards Gr (32) -> Human calls Pon
+        const auto gr_opp = alloc.Alloc(32);
+        st.wall_remaining = 68;
+        st.current_turn_seat = 1;
+        st.players[1].hand.push_back(gr_opp);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        st.players[1].hand.pop_back();
+        st.players[1].discards.push_back(gr_opp);
+        st.last_discard = gr_opp;
+        st.current_turn_seat = 0;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "dahai"));
+
+        mj::TileInstance gr_a = st.Human().hand[11];
+        mj::TileInstance gr_b = st.Human().hand[12];
+        RemoveOneByKiwamiId(st.Human().hand, gr_a.kiwami_id);
+        RemoveOneByKiwamiId(st.Human().hand, gr_b.kiwami_id);
+        mj::Meld h_pon;
+        h_pon.type = mj::MeldType::Pon;
+        h_pon.is_open = true;
+        h_pon.base_tile34 = 32;
+        h_pon.tiles = { gr_opp, gr_a, gr_b };
+        st.Human().melds.push_back(h_pon);
+        st.players[1].discards.back().is_called_discard = true;
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = 0;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "pon"));
+
+        // Human discards 2z (S)
+        const auto h_disc2 = st.Human().hand.back();
+        st.Human().hand.pop_back();
+        st.Human().discards.push_back(h_disc2);
+        st.last_discard = h_disc2;
+        st.current_turn_seat = 1;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "dahai"));
+
+        // Opponent 1 draws and discards 9m -> Opponent 2 calls Pon on 9m
+        const auto m9_a = alloc.Alloc(8);
+        const auto m9_b = alloc.Alloc(8);
+        const auto m9_c = alloc.Alloc(8);
+        const auto m9_d = alloc.Alloc(8);
+        st.wall_remaining = 67;
+        st.current_turn_seat = 1;
+        st.players[1].hand.push_back(m9_a);
+        out = tracker.ProcessState(st);
+        st.players[1].hand.pop_back();
+        st.players[1].discards.push_back(m9_a);
+        st.last_discard = m9_a;
+        st.current_turn_seat = 2;
+        out = tracker.ProcessState(st);
+
+        mj::Meld opp_pon;
+        opp_pon.type = mj::MeldType::Pon;
+        opp_pon.is_open = true;
+        opp_pon.base_tile34 = 8;
+        opp_pon.tiles = { m9_a, m9_b, m9_c };
+        st.players[2].melds.push_back(opp_pon);
+        st.players[2].hand.resize(10);
+        st.players[1].discards.back().is_called_discard = true;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "pon"));
+
+        // Opponent 2 discards 9s
+        const auto opp2_d = alloc.Alloc(26);
+        st.players[2].discards.push_back(opp2_d);
+        st.last_discard = opp2_d;
+        st.current_turn_seat = 3;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "dahai"));
+
+        // Opponent 3 draws & discards 9p
+        const auto opp3_d = alloc.Alloc(17);
+        st.wall_remaining = 66;
+        st.current_turn_seat = 3;
+        st.players[3].hand.push_back(opp3_d);
+        out = tracker.ProcessState(st);
+        st.players[3].hand.pop_back();
+        st.players[3].discards.push_back(opp3_d);
+        st.last_discard = opp3_d;
+        st.current_turn_seat = 0;
+        out = tracker.ProcessState(st);
+
+        // Human draws 4th Gr and upgrades Pon -> Daiminkan (4 tiles) -> must emit "kakan"
+        const auto gr_4 = alloc.Alloc(32);
+        st.wall_remaining = 65;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(gr_4);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        RemoveOneByKiwamiId(st.Human().hand, gr_4.kiwami_id);
+        st.Human().melds[0].type = mj::MeldType::Daiminkan;
+        st.Human().melds[0].tiles.push_back(gr_4);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "kakan"));
+
+        // Human draws rinshan 1s and discards it
+        const auto rinshan = alloc.Alloc(18);
+        st.wall_remaining = 64;
+        st.Human().hand.push_back(rinshan);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        RemoveOneByKiwamiId(st.Human().hand, rinshan.kiwami_id);
+        st.Human().discards.push_back(rinshan);
+        st.last_discard = rinshan;
+        st.current_turn_seat = 1;
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "dahai"));
+
+        // Opponent 1 draws & discards 1p
+        const auto opp1_1p = alloc.Alloc(9);
+        st.wall_remaining = 63;
+        st.current_turn_seat = 1;
+        st.players[1].hand.push_back(opp1_1p);
+        out = tracker.ProcessState(st);
+        st.players[1].hand.pop_back();
+        st.players[1].discards.push_back(opp1_1p);
+        st.last_discard = opp1_1p;
+        st.current_turn_seat = 2;
+        out = tracker.ProcessState(st);
+
+        // Opponent 2 draws 4th 9m and upgrades Pon -> Daiminkan (4 tiles) -> must emit "kakan"
+        st.wall_remaining = 62;
+        st.current_turn_seat = 2;
+        st.players[2].hand.push_back(m9_d);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        st.players[2].hand.pop_back();
+        st.players[2].melds[0].type = mj::MeldType::Daiminkan;
+        st.players[2].melds[0].tiles.push_back(m9_d);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "kakan"));
+    }
+
+    // 7. Dual Red 5p dynamic "5pr" assignment
+    {
+        // 7a. kiwami_id=88 is dora_marker ("5p"), human holds kiwami_id=89 (emits "5pr")
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 70);
+        st.dora_indicators.push_back(MakeKiwamiTile(88, true));
+        TileAllocator alloc;
+        auto hand = alloc.AllocNotation("123m46p789s1234z"); // 12 tiles
+        hand.push_back(MakeKiwamiTile(89, true)); // 13th tile: 2nd red 5p
+        st.Human().hand = std::move(hand);
+        auto out = tracker.ProcessState(st);
+        CHECK(out.synced);
+        const std::string sk = FindEventContaining(out, "\"type\":\"start_kyoku\"");
+        CHECK(!sk.empty());
+        CHECK(sk.find("\"dora_marker\":\"5p\"") != std::string::npos);
+        CHECK(sk.find("\"5pr\"") != std::string::npos);
+
+        // Human draws 1m and discards kiwami_id=89 -> dahai must emit "pai":"5pr"
+        const auto drawn = alloc.Alloc(0);
+        st.wall_remaining = 69;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(drawn);
+        out = tracker.ProcessState(st);
+        CHECK(ContainsEventType(out, "tsumo"));
+
+        RemoveOneByKiwamiId(st.Human().hand, 89);
+        st.Human().discards.push_back(MakeKiwamiTile(89, true));
+        st.last_discard = st.Human().discards.back();
+        st.current_turn_seat = 1;
+        out = tracker.ProcessState(st);
+        CHECK(!FindEventContaining(out, "\"type\":\"dahai\"", "\"pai\":\"5pr\"").empty());
+    }
+
+    {
+        // 7b. Human holds BOTH 88 and 89 -> exactly ONE "5pr" and ONE "5p" in start_kyoku
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 70);
+        TileAllocator alloc;
+        st.dora_indicators.push_back(alloc.Alloc(0));
+        auto hand = alloc.AllocNotation("123m4p789s1234z"); // 11 tiles
+        hand.push_back(MakeKiwamiTile(88, true));
+        hand.push_back(MakeKiwamiTile(89, true));
+        st.Human().hand = std::move(hand);
+        const auto out = tracker.ProcessState(st);
+        CHECK(out.synced);
+        const std::string sk = FindEventContaining(out, "\"type\":\"start_kyoku\"");
+        CHECK(!sk.empty());
+        const auto count_substr = [](const std::string& hay, const std::string& needle) -> int {
+            int count = 0;
+            size_t pos = 0;
+            while ((pos = hay.find(needle, pos)) != std::string::npos) {
+                ++count;
+                pos += needle.size();
+            }
+            return count;
+        };
+        EXPECT_EQ(count_substr(sk, "\"5pr\""), 1);
+        EXPECT_EQ(count_substr(sk, "\"5p\""), 1);
+    }
 }
 
 void TestMortalMissingRuntime() {
@@ -677,6 +909,319 @@ void TestMortalEndToEnd(const std::string& runtime_dir) {
         CHECK(adv.primary_action == mj::ActionKind::Discard);
         CHECK(adv.recommended_hand_index >= 0 &&
               adv.recommended_hand_index < static_cast<int>(st.Human().hand.size()));
+    }
+
+    // Scenario E: Full Kakan-as-Daiminkan end-to-end + Ryanshibari (min_han == 2) bypass
+    {
+        TileAllocator alloc;
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 70);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        st.Human().hand = alloc.AllocNotation("123m456p789s12z66z");
+        auto combined = tracker.ProcessState(st);
+        CHECK(combined.synced);
+
+        auto append_events = [&](const mj::MjaiTracker::UpdateOutput& step) {
+            combined.synced = step.synced;
+            combined.player_id = step.player_id;
+            combined.events.insert(combined.events.end(), step.events.begin(), step.events.end());
+        };
+
+        // Human draws & discards 1s
+        const auto h_d1 = alloc.Alloc(18);
+        st.wall_remaining = 69;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(h_d1);
+        append_events(tracker.ProcessState(st));
+
+        RemoveOneByKiwamiId(st.Human().hand, h_d1.kiwami_id);
+        st.Human().discards.push_back(h_d1);
+        st.last_discard = h_d1;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+
+        // Seat 1 draws & discards Gr (32) -> Human calls Pon
+        const auto gr_opp = alloc.Alloc(32);
+        st.wall_remaining = 68;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+        st.players[1].discards.push_back(gr_opp);
+        st.last_discard = gr_opp;
+        st.current_turn_seat = 0;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        append_events(tracker.ProcessState(st));
+
+        mj::TileInstance gr_a = st.Human().hand[11];
+        mj::TileInstance gr_b = st.Human().hand[12];
+        RemoveOneByKiwamiId(st.Human().hand, gr_a.kiwami_id);
+        RemoveOneByKiwamiId(st.Human().hand, gr_b.kiwami_id);
+        mj::Meld h_pon;
+        h_pon.type = mj::MeldType::Pon;
+        h_pon.is_open = true;
+        h_pon.base_tile34 = 32;
+        h_pon.tiles = { gr_opp, gr_a, gr_b };
+        st.Human().melds.push_back(h_pon);
+        st.players[1].discards.back().is_called_discard = true;
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = 0;
+        append_events(tracker.ProcessState(st));
+
+        // Human discards 2z
+        const auto h_d2 = st.Human().hand.back();
+        st.Human().hand.pop_back();
+        st.Human().discards.push_back(h_d2);
+        st.last_discard = h_d2;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+
+        // Opponents 1, 2, 3 draw & discard
+        const auto o1 = alloc.Alloc(8);
+        st.wall_remaining = 67;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+        st.players[1].discards.push_back(o1);
+        st.last_discard = o1;
+        st.current_turn_seat = 2;
+        append_events(tracker.ProcessState(st));
+
+        const auto o2 = alloc.Alloc(26);
+        st.wall_remaining = 66;
+        st.current_turn_seat = 2;
+        append_events(tracker.ProcessState(st));
+        st.players[2].discards.push_back(o2);
+        st.last_discard = o2;
+        st.current_turn_seat = 3;
+        append_events(tracker.ProcessState(st));
+
+        const auto o3 = alloc.Alloc(17);
+        st.wall_remaining = 65;
+        st.current_turn_seat = 3;
+        append_events(tracker.ProcessState(st));
+        st.players[3].discards.push_back(o3);
+        st.last_discard = o3;
+        st.current_turn_seat = 0;
+        append_events(tracker.ProcessState(st));
+
+        // Human draws 4th Gr, upgrades Pon -> Daiminkan (4 tiles), draws rinshan 1s
+        const auto gr_4 = alloc.Alloc(32);
+        st.wall_remaining = 64;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(gr_4);
+        append_events(tracker.ProcessState(st));
+
+        RemoveOneByKiwamiId(st.Human().hand, gr_4.kiwami_id);
+        st.Human().melds[0].type = mj::MeldType::Daiminkan;
+        st.Human().melds[0].tiles.push_back(gr_4);
+        append_events(tracker.ProcessState(st));
+
+        const auto rinshan = alloc.Alloc(18);
+        st.wall_remaining = 63;
+        st.Human().hand.push_back(rinshan);
+        append_events(tracker.ProcessState(st));
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        const bool ok = run_eval("KakanDaiminkan", combined, st, adv, ms, note);
+        CHECK(ok);
+        CHECK(adv.primary_action == mj::ActionKind::Discard);
+        CHECK(adv.recommended_hand_index >= 0 &&
+              adv.recommended_hand_index < static_cast<int>(st.Human().hand.size()));
+
+        // Ryanshibari (min_han == 2) bypass: SyncAndEvaluate returns false with empty note
+        st.min_han = 2;
+        mj::MjaiTracker::UpdateOutput no_upd;
+        no_upd.synced = true;
+        no_upd.player_id = 0;
+        mj::AdviceResult ryan_adv;
+        double ryan_ms = 0.0;
+        std::string ryan_note;
+        const bool ryan_ok = run_eval("RyanshibariBypass", no_upd, st, ryan_adv, ryan_ms, ryan_note);
+        CHECK(!ryan_ok);
+        CHECK(ryan_note.empty());
+
+        const auto ryan_base = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, completion);
+        bool used_sp = false;
+        const bool goal_ok = engine.EvaluateGoalSync(
+            no_upd, st, ryan_base, completion, true, true,
+            ryan_adv, ryan_ms, ryan_note, used_sp);
+        CHECK(!goal_ok);
+    }
+
+    // Scenario F: Illegal Ron blocked by available_actions guard (East 3 H7 L1422 repro)
+    {
+        TileAllocator alloc;
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 70);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        // Human: 123m 56m 456p 789s 55z (open Pon Wh later, tenpai waiting on 4m/7m)
+        st.Human().hand = alloc.AllocNotation("123m56m456p789s55z");
+        st.Human().turn_mode = 2;
+        auto combined = tracker.ProcessState(st);
+        CHECK(combined.synced);
+
+        auto append_events = [&](const mj::MjaiTracker::UpdateOutput& step) {
+            combined.synced = step.synced;
+            combined.player_id = step.player_id;
+            combined.events.insert(combined.events.end(), step.events.begin(), step.events.end());
+        };
+
+        // Human draws & discards 1s
+        const auto h_d = alloc.Alloc(18);
+        st.wall_remaining = 69;
+        st.current_turn_seat = 0;
+        st.Human().hand.push_back(h_d);
+        append_events(tracker.ProcessState(st));
+        RemoveOneByKiwamiId(st.Human().hand, h_d.kiwami_id);
+        st.Human().discards.push_back(h_d);
+        st.last_discard = h_d;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+
+        // Seat 1 draws & discards Wh (31) -> Human calls Pon
+        const auto wh_opp = alloc.Alloc(31);
+        st.wall_remaining = 68;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+        st.players[1].discards.push_back(wh_opp);
+        st.last_discard = wh_opp;
+        st.current_turn_seat = 0;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kPon;
+        append_events(tracker.ProcessState(st));
+
+        mj::TileInstance wh_a = st.Human().hand[11];
+        mj::TileInstance wh_b = st.Human().hand[12];
+        RemoveOneByKiwamiId(st.Human().hand, wh_a.kiwami_id);
+        RemoveOneByKiwamiId(st.Human().hand, wh_b.kiwami_id);
+        mj::Meld wh_pon;
+        wh_pon.type = mj::MeldType::Pon;
+        wh_pon.is_open = true;
+        wh_pon.base_tile34 = 31;
+        wh_pon.tiles = { wh_opp, wh_a, wh_b };
+        st.Human().melds.push_back(wh_pon);
+        st.players[1].discards.back().is_called_discard = true;
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = 0;
+        append_events(tracker.ProcessState(st));
+
+        // Human discards 1m (from 123m? wait, keep tenpai: draw 9p? No, just discard 9s? Even simpler: hand 123m 56m 456p 78s -> wait on 4m/7m after Pon)
+        // Human currently has 123m 56m 456p 789s (11 tiles). Discard 9s -> 10 tiles (not tenpai), instead discard 1m leaves 23m 56m 456p 789s (wait 1m/4m/7m!)
+        const auto m1 = st.Human().hand[0];
+        RemoveOneByKiwamiId(st.Human().hand, m1.kiwami_id);
+        st.Human().discards.push_back(m1);
+        st.last_discard = m1;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+
+        // Seat 1 & 2 discard safe tiles
+        const auto o1 = alloc.Alloc(27);
+        st.wall_remaining = 67;
+        st.current_turn_seat = 1;
+        append_events(tracker.ProcessState(st));
+        st.players[1].discards.push_back(o1);
+        st.last_discard = o1;
+        st.current_turn_seat = 2;
+        append_events(tracker.ProcessState(st));
+
+        const auto o2 = alloc.Alloc(28);
+        st.wall_remaining = 66;
+        st.current_turn_seat = 2;
+        append_events(tracker.ProcessState(st));
+        st.players[2].discards.push_back(o2);
+        st.last_discard = o2;
+        st.current_turn_seat = 3;
+        append_events(tracker.ProcessState(st));
+
+        // Seat 3 discards 4m (winning tile), but live Kiwami offers only kPass | kChi (NO kRon!)
+        const auto m4_opp = alloc.Alloc(3);
+        st.wall_remaining = 65;
+        st.current_turn_seat = 3;
+        append_events(tracker.ProcessState(st));
+        st.players[3].discards.push_back(m4_opp);
+        st.last_discard = m4_opp;
+        st.current_turn_seat = 0;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPass | mj::ActionMask::kChi;
+        st.min_han = 1;
+        append_events(tracker.ProcessState(st));
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        const bool ok = run_eval("IllegalRonBlocked", combined, st, adv, ms, note);
+        if (ok) {
+            CHECK(adv.primary_action != mj::ActionKind::Ron);
+            if (adv.primary_action != mj::ActionKind::Discard &&
+                adv.primary_action != mj::ActionKind::RiichiDiscard) {
+                CHECK(adv.recommended_hand_index == -1);
+                CHECK(!adv.cursor_on_best);
+            }
+        }
+    }
+
+    // Scenario G: Illegal Kan blocked when acts == 0 & Missed live win guard
+    {
+        TileAllocator alloc;
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 69);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        // Human has 4x Wh (5z = tile34 31) in hand, mode == 0, acts == 0 (NO kKan)
+        st.Human().hand = alloc.AllocNotation("123m456p789s1z5555z");
+        st.Human().available_actions = 0;
+        auto upd = tracker.ProcessState(st);
+        CHECK(upd.synced);
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        const bool ok = run_eval("IllegalKanBlocked", upd, st, adv, ms, note);
+        CHECK(ok);
+        CHECK(adv.primary_action != mj::ActionKind::Kan);
+
+        // Missed live win guard: baseline says Tsumo on a state where Mortal mask[43] == 0
+        mj::MjaiTracker::UpdateOutput no_upd;
+        no_upd.synced = true;
+        no_upd.player_id = 0;
+        auto win_base = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, completion);
+        win_base.valid = true;
+        win_base.primary_action = mj::ActionKind::Tsumo;
+        mj::AdviceResult win_adv;
+        double win_ms = 0.0;
+        std::string win_note;
+        const bool win_ok = engine.SyncAndEvaluate(no_upd, st, win_base, win_adv, win_ms, win_note);
+        CHECK(!win_ok);
+    }
+
+    // Scenario H: Dual Red 5p (kiwami_id = 89) end-to-end & banner label check
+    {
+        TileAllocator alloc;
+        mj::MjaiTracker tracker;
+        auto st = MakeBaseState(0, 0, 69);
+        st.dora_indicators.push_back(MakeKiwamiTile(88, true)); // dora_marker = 5p
+        auto hand = alloc.AllocNotation("123m46p789s1234z");    // 12 tiles
+        hand.push_back(MakeKiwamiTile(89, true));               // red 5p (13th)
+        hand.push_back(alloc.Alloc(31));                        // P (14th)
+        st.Human().hand = std::move(hand);
+        auto upd = tracker.ProcessState(st);
+        CHECK(upd.synced);
+        const std::string sk = FindEventContaining(upd, "\"type\":\"start_kyoku\"");
+        CHECK(!sk.empty());
+        CHECK(sk.find("\"5pr\"") != std::string::npos);
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        const bool ok = run_eval("DualRed5p", upd, st, adv, ms, note);
+        CHECK(ok);
+        CHECK(adv.primary_action == mj::ActionKind::Discard);
+        if (adv.recommended_hand_index >= 0 &&
+            adv.recommended_hand_index < static_cast<int>(st.Human().hand.size()) &&
+            st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].is_red5 &&
+            st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34 == 13) {
+            CHECK(adv.primary_title == "DISCARD 0p");
+        }
     }
 
     if (eval_count > 0) {

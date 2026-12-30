@@ -1023,7 +1023,12 @@ bool MortalEngine::EvaluateLocked(const GameState& state,
         return false;
     }
 
-    if (!baseline.valid || state.Human().turn_mode == 2) {
+    if (!baseline.valid || state.Human().turn_mode == 2 || baseline.primary_action == ActionKind::Wait) {
+        return false;
+    }
+
+    if (state.min_han >= 2) {
+        // Mortal-S42 is Tenhou 1-han min; leave out_note empty so no LogWarn fires.
         return false;
     }
 
@@ -1050,6 +1055,68 @@ bool MortalEngine::EvaluateLocked(const GameState& state,
         return false;
     }
 
+    const auto& human = state.Human();
+    const auto& hand = human.hand;
+    const uint32_t acts = human.available_actions;
+    const int mode = human.turn_mode;
+
+    if ((baseline.primary_action == ActionKind::Tsumo || baseline.primary_action == ActionKind::Ron) &&
+        mask[43] == 0) {
+        out_note = "Mortal missed live win action";
+        return false;
+    }
+
+    if (mode == 0) {
+        mask[38] = mask[39] = mask[40] = mask[41] = mask[45] = 0;
+        if ((acts & ActionMask::kRiichi) == 0) {
+            mask[37] = 0;
+        }
+        if ((acts & ActionMask::kKan) == 0) {
+            mask[42] = 0;
+        }
+        if ((acts & ActionMask::kTsumo) == 0) {
+            mask[43] = 0;
+        }
+        if ((acts & ActionMask::kNineTerm) == 0) {
+            mask[44] = 0;
+        }
+        for (int a = 0; a <= 36; ++a) {
+            if (mask[static_cast<size_t>(a)] != 0) {
+                const auto [t34, red] = ActionIndexToTile(a);
+                if (FindHandIndexForTile(hand, t34, red) < 0) {
+                    mask[static_cast<size_t>(a)] = 0;
+                }
+            }
+        }
+    } else if (mode == 1) {
+        for (int a = 0; a <= 37; ++a) {
+            mask[static_cast<size_t>(a)] = 0;
+        }
+        mask[44] = 0;
+        if (acts != 0) {
+            if ((acts & ActionMask::kChi) == 0) {
+                mask[38] = mask[39] = mask[40] = 0;
+            }
+            if ((acts & ActionMask::kPon) == 0) {
+                mask[41] = 0;
+            }
+            if ((acts & ActionMask::kKan) == 0) {
+                mask[42] = 0;
+            }
+            if ((acts & ActionMask::kRon) == 0) {
+                mask[43] = 0;
+            }
+            if ((acts & ActionMask::kPass) == 0) {
+                mask[45] = 0;
+            }
+        }
+    }
+
+    if (!std::any_of(mask.begin(), mask.end(), [](uint8_t v) { return v != 0; })) {
+        out_note = "Mortal mask mismatched live actions";
+        return false;
+    }
+
     std::array<float, kNumActions> q{};
     std::string run_err;
     if (!runtime_->RunInference(mask, q, run_err)) {
@@ -1067,13 +1134,21 @@ bool MortalEngine::EvaluateLocked(const GameState& state,
     const std::string best_pct = FormatPct(probs[static_cast<size_t>(best_action)]);
 
     out_advice = baseline;
-    const auto& hand = state.Human().hand;
+    if (best_action >= 38) {
+        out_advice.recommended_hand_index = -1;
+        out_advice.cursor_delta = 0;
+        out_advice.cursor_on_best = false;
+    }
 
     if (best_action >= 0 && best_action <= 36) {
         const auto [tile34, is_red5] = ActionIndexToTile(best_action);
         const int matched_idx = FindHandIndexForTile(hand, tile34, is_red5);
+        const bool actual_red5 =
+            (matched_idx >= 0 && matched_idx < static_cast<int>(hand.size()))
+                ? (state.red_dora_enabled && hand[static_cast<size_t>(matched_idx)].is_red5)
+                : is_red5;
         out_advice.primary_action = ActionKind::Discard;
-        out_advice.primary_title = std::string("DISCARD ") + Tile34ToShortName(tile34, is_red5);
+        out_advice.primary_title = std::string("DISCARD ") + Tile34ToShortName(tile34, actual_red5);
         out_advice.recommended_hand_index = matched_idx;
         out_advice.cursor_delta =
             (matched_idx >= 0 && state.hovered_hand_idx >= 0) ? (matched_idx - state.hovered_hand_idx) : 0;
@@ -1130,9 +1205,13 @@ bool MortalEngine::EvaluateLocked(const GameState& state,
         const auto riichi_probs = ComputeMaskedSoftmax(riichi_q, riichi_mask, 0, 37);
         const auto [tile34, is_red5] = ActionIndexToTile(best_discard);
         const int matched_idx = FindHandIndexForTile(hand, tile34, is_red5);
+        const bool actual_red5 =
+            (matched_idx >= 0 && matched_idx < static_cast<int>(hand.size()))
+                ? (state.red_dora_enabled && hand[static_cast<size_t>(matched_idx)].is_red5)
+                : is_red5;
 
         out_advice.primary_action = ActionKind::RiichiDiscard;
-        out_advice.primary_title = std::string("DECLARE RIICHI + DISCARD ") + Tile34ToShortName(tile34, is_red5);
+        out_advice.primary_title = std::string("DECLARE RIICHI + DISCARD ") + Tile34ToShortName(tile34, actual_red5);
         out_advice.recommended_hand_index = matched_idx;
         out_advice.cursor_delta =
             (matched_idx >= 0 && state.hovered_hand_idx >= 0) ? (matched_idx - state.hovered_hand_idx) : 0;
@@ -1734,7 +1813,7 @@ bool MortalEngine::EvaluateUnifiedLocked(const GameState& state,
                                          bool& out_used_sp) {
     out_used_sp = false;
     out_latency_ms = 0.0;
-    if (!baseline.valid || state.Human().turn_mode == 2) {
+    if (!baseline.valid || state.Human().turn_mode == 2 || baseline.primary_action == ActionKind::Wait) {
         return false;
     }
 

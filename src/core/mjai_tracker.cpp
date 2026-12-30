@@ -119,15 +119,24 @@ void MjaiTracker::Reset() {
     last_actor_ = 0;
 
     synthetic_red5p_emitted_ = false;
+    red5p_primary_kiwami_id_ = -1;
 }
 
 std::string MjaiTracker::FormatTile(const TileInstance& tile, bool red_dora_enabled) {
-    if (red_dora_enabled && tile.kiwami_id < 0 && tile.is_red5 && tile.tile34 == 13) {
-        if (synthetic_red5p_emitted_) {
-            return "5p";
+    if (red_dora_enabled && tile.tile34 == 13) {
+        if (tile.kiwami_id == 88 || tile.kiwami_id == 89) {
+            if (red5p_primary_kiwami_id_ < 0) {
+                red5p_primary_kiwami_id_ = tile.kiwami_id;
+            }
+            return (tile.kiwami_id == red5p_primary_kiwami_id_) ? "5pr" : "5p";
         }
-        synthetic_red5p_emitted_ = true;
-        return "5pr";
+        if (tile.kiwami_id < 0 && tile.is_red5) {
+            if (synthetic_red5p_emitted_) {
+                return "5p";
+            }
+            synthetic_red5p_emitted_ = true;
+            return "5pr";
+        }
     }
     return TileToMjaiString(tile, red_dora_enabled);
 }
@@ -177,6 +186,7 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
         last_discard_tile34_ = -1;
         last_actor_ = (state.dealer_seat >= 0 && state.dealer_seat < 4) ? state.dealer_seat : 0;
         synthetic_red5p_emitted_ = false;
+        red5p_primary_kiwami_id_ = -1;
 
         out.round_reset = true;
         out.player_id = state.human_seat;
@@ -203,6 +213,22 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
             prev_state_ = state;
             prev_wall_ = state.wall_remaining;
             return out;
+        }
+
+        if (state.red_dora_enabled) {
+            const size_t scan_count =
+                (state.wall_remaining == 69 &&
+                 state.dealer_seat == state.human_seat &&
+                 human.hand.size() == 14)
+                    ? 14
+                    : std::min<size_t>(13, human.hand.size());
+            for (size_t i = 0; i < scan_count; ++i) {
+                const TileInstance& t = human.hand[i];
+                if (t.tile34 == 13 && (t.kiwami_id == 88 || t.kiwami_id == 89)) {
+                    red5p_primary_kiwami_id_ = t.kiwami_id;
+                    break;
+                }
+            }
         }
 
         // Emit start_kyoku
@@ -362,7 +388,12 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
         for (size_t i = 0; i < shared_melds; ++i) {
             const Meld& prev_meld = prev.melds[i];
             const Meld& cur_meld = cur.melds[i];
-            if (prev_meld.type == MeldType::Pon && cur_meld.type == MeldType::Kakan) {
+            const bool upgraded_to_kakan =
+                prev_meld.type == MeldType::Pon &&
+                prev_meld.tiles.size() == 3 &&
+                (cur_meld.type == MeldType::Kakan || cur_meld.type == MeldType::Daiminkan) &&
+                cur_meld.tiles.size() == 4;
+            if (upgraded_to_kakan) {
                 if (cur_meld.tiles.empty()) continue;
                 int added_idx = static_cast<int>(cur_meld.tiles.size()) - 1;
                 for (size_t k = 0; k < cur_meld.tiles.size(); ++k) {
@@ -391,6 +422,7 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
                     "{\"type\":\"kakan\",\"actor\":" + std::to_string(s) +
                     ",\"pai\":\"" + pai +
                     "\",\"consumed\":" + FormatTileArrayJson(consumed) + "}");
+                last_drawn_id_[si] = -1;
                 last_actor_ = s;
             }
         }
@@ -458,6 +490,7 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
                 out.events.push_back(
                     "{\"type\":\"ankan\",\"actor\":" + std::to_string(s) +
                     ",\"consumed\":" + FormatTileArrayJson(consumed) + "}");
+                last_drawn_id_[si] = -1;
                 last_actor_ = s;
             } else if (meld.type == MeldType::Kakan) {
                 const size_t n = meld.tiles.size();
@@ -471,6 +504,7 @@ MjaiTracker::UpdateOutput MjaiTracker::ProcessState(const GameState& state) {
                     "{\"type\":\"kakan\",\"actor\":" + std::to_string(s) +
                     ",\"pai\":\"" + pai +
                     "\",\"consumed\":" + FormatTileArrayJson(consumed) + "}");
+                last_drawn_id_[si] = -1;
                 last_actor_ = s;
             }
         }

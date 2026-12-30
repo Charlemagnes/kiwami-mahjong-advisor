@@ -204,6 +204,8 @@ void ParseMelds(const RawPlayerTiles& pt,
             meld_type = mj::MeldType::Ankan;
             is_open = false;
         } else if (mt == 4) {
+            // Yakuza Kiwami sets raw meld_type == 4 for both fresh Daiminkan
+            // and Pon-to-Kakan upgrades (distinguished across frames by MjaiTracker).
             if (idx + 4 > count) break;
             take = 4;
             meld_type = mj::MeldType::Daiminkan;

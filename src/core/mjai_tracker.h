@@ -62,6 +62,7 @@ private:
     int last_actor_ = 0;
 
     bool synthetic_red5p_emitted_ = false;
+    int red5p_primary_kiwami_id_ = -1;
 };
 
 } // namespace mj

@@ -839,7 +839,7 @@ AdviceResult EvaluateGameState(const GameState& state,
         case ObjectiveMode::Auto:
         default:
             result.goal_note = (state.min_han >= 2)
-                                   ? "Two-han min active — secure 2+ yaku han"
+                                   ? "2-han min (5+ Honba) - C++ advisor"
                                    : "Fastest valid win";
             break;
     }
@@ -1348,7 +1348,7 @@ AdviceResult EvaluateGameState(const GameState& state,
     // -----------------------------------------------------------------------
     // SELF TURN (turn_mode == 0)
     // -----------------------------------------------------------------------
-    if (human.turn_mode == 0) {
+    if (human.turn_mode == 0 && CountTotalTiles(counts) == 14 - 3 * open_melds) {
         const bool has_tsumo = (human.available_actions & ActionMask::kTsumo) != 0;
 
         if (has_tsumo && CountTotalTiles(counts) == 14 - 3 * open_melds) {

@@ -240,6 +240,7 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
             bool hk_save_needed = false;
             if (HandleHotkeys(g_hwnd, g_config, g_goal, hk_save_needed)) {
                 g_cache_dirty = true;
+                g_last_mortal_submitted_fp = 0;
             }
 
             bool ui_save_needed = false;
@@ -500,6 +501,29 @@ HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap_chain, UINT sync_interv
                 if (prev_dsv) prev_dsv->Release();
             } else {
                 g_want_capture_mouse.store(false);
+                if (g_config.use_mortal_ai && g_mortal_engine.IsReady() && mem::IsMinigameDllLoaded()) {
+                    mem::ReadGameState(g_last_state, g_last_debug);
+                    if (g_last_state.active) {
+                        const auto mjai_update = g_mjai_tracker.ProcessState(g_last_state);
+                        if (mjai_update.round_reset) {
+                            g_last_mortal_submitted_fp = 0;
+                            g_last_mortal_logged_nc_fp = 0;
+                            g_mortal_applied_nc_fp = 0;
+                            g_last_mortal_note.clear();
+                        }
+                        if (mjai_update.round_reset || !mjai_update.events.empty()) {
+                            g_mortal_engine.SubmitSyncOnly(mjai_update);
+                        }
+                    } else if (g_mjai_tracker.IsSynced() || g_prev_active) {
+                        g_mjai_tracker.Reset();
+                        g_last_mortal_submitted_fp = 0;
+                        g_last_mortal_logged_nc_fp = 0;
+                        g_mortal_applied_nc_fp = 0;
+                        g_last_mortal_note.clear();
+                        g_prev_active = false;
+                        g_cache_dirty = true;
+                    }
+                }
             }
 
             if (hk_save_needed || ui_save_needed) {

@@ -1455,6 +1455,52 @@ void TestNonCursorFingerprintNormalization() {
     }
 }
 
+void TestPostKakanAndRyanshibariGoalNote() {
+    // 1. Transient 13-tile post-Kakan frame (turn_mode == 0, 3 open melds, 4 concealed tiles)
+    //    must fall through to IDLE / WAITING as TENPAI instead of recommending a discard.
+    {
+        auto st = MakeBaseGameState("7m8m6s6s");
+        st.Human().turn_mode = 0;
+        st.Human().riichi_state = 1;
+        st.Human().available_actions = mj::ActionMask::kKan;
+        st.hovered_hand_idx = -1;
+
+        mj::Meld kan_gr;
+        kan_gr.type = mj::MeldType::Daiminkan;
+        kan_gr.is_open = true;
+        kan_gr.base_tile34 = 32; // Gr
+        for (int i = 0; i < 4; ++i) {
+            kan_gr.tiles.push_back(MakeTile(32));
+        }
+
+        st.Human().melds = {MakeChiMeld(15), kan_gr, MakeChiMeld(12)}; // 789p, GrGrGrGr, 456p
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Wait);
+        EXPECT_EQ(adv.recommended_hand_index, -1);
+        CHECK(adv.primary_title.find("TENPAI") != std::string::npos);
+    }
+
+    // 2. Ryanshibari (min_han == 2) WinFast goal_note surfaces "2-han min" for turn_mode 0 and 2.
+    {
+        auto st = MakeBaseGameState("123m456m789p23s44z9p");
+        st.honba = 5;
+        st.min_han = 2;
+        st.Human().turn_mode = 0;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv.valid);
+        CHECK(adv.goal_note.find("2-han min") != std::string::npos);
+
+        auto st_wait = MakeBaseGameState("123m456m789p23s44z");
+        st_wait.honba = 5;
+        st_wait.min_han = 2;
+        st_wait.Human().turn_mode = 2;
+        const auto adv_wait = mj::EvaluateGameState(st_wait, mj::ObjectiveMode::WinFast, NoGoals());
+        CHECK(adv_wait.valid);
+        CHECK(adv_wait.goal_note.find("2-han min") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1473,6 +1519,7 @@ int main() {
     TestToitoiAndRonSettlement();
     TestEfficiencyToitoiPonAndRiichi();
     TestNonCursorFingerprintNormalization();
+    TestPostKakanAndRyanshibariGoalNote();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "
