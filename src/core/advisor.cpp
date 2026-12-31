@@ -988,7 +988,22 @@ AdviceResult EvaluateGameState(const GameState& state,
                     chi.recommended = false;
                     chi.reason = "Breaks closed hand — Riichi impossible";
                 } else if (scoring_goal == ObjectiveMode::FullStraight) {
-                    if (!is_aligned_ittsu) {
+                    const bool zero_non_ittsu_before =
+                        (result.best_ittsu.suit >= 0 &&
+                         CountNonIttsuMelds(human.melds, result.best_ittsu.suit) == 0);
+                    const bool is_other_suit_4th_meld =
+                        (suit != result.best_ittsu.suit &&
+                         zero_non_ittsu_before &&
+                         !result.best_ittsu.dead_suit &&
+                         m.ittsu_after_best < result.best_ittsu.shanten &&
+                         m.ittsu_after_best <= 2 &&
+                         !(state.min_han >= 2 && !have_open_yaku));
+                    if (is_other_suit_4th_meld) {
+                        chi.recommended = true;
+                        chi.reason = "Locks 4th meld for " +
+                                     std::string(SuitName(result.best_ittsu.suit)) +
+                                     " Full Straight";
+                    } else if (!is_aligned_ittsu) {
                         chi.recommended = false;
                         chi.reason = "Misaligned Chi (not 123/456/789)";
                     } else if (cur_suit_ittsu.dead_suit || m.ittsu_suit_dead) {
@@ -1082,7 +1097,8 @@ AdviceResult EvaluateGameState(const GameState& state,
                 }
                 if ((scoring_goal == ObjectiveMode::Mangan ||
                      scoring_goal == ObjectiveMode::Haneman ||
-                     scoring_goal == ObjectiveMode::FullStraight) &&
+                     (scoring_goal == ObjectiveMode::FullStraight &&
+                      requested_goal != ObjectiveMode::FullStraight)) &&
                     result.any_riichi_opponent && m.shanten_after >= 2) {
                     chi.recommended = false;
                     chi.reason = "Opponent Riichi — too slow to open";
@@ -1144,15 +1160,30 @@ AdviceResult EvaluateGameState(const GameState& state,
                         breaks_needed_rank = true;
                     }
                 }
+                const bool improves_shape =
+                    (m.ittsu_after_suit < result.best_ittsu.shanten) ||
+                    (is_yakuhai && m.shanten_after < result.current_shanten.overall);
+                const bool non_yakuhai_timing_ok =
+                    is_yakuhai ||
+                    m.ittsu_after_suit <= 2 ||
+                    (m.ittsu_after_suit <= 3 && state.wall_remaining <= 45);
+                const bool min_han_blocks_pon =
+                    (!is_yakuhai && state.min_han >= 2 && !have_open_yaku);
                 if (zero_non_ittsu_before && preserves_target_suit && !breaks_needed_rank &&
-                    (is_yakuhai || m.shanten_after < result.current_shanten.overall)) {
+                    improves_shape && non_yakuhai_timing_ok && !min_han_blocks_pon) {
                     pon.recommended = true;
                     pon.reason = is_yakuhai
-                                     ? "Yakuhai Pon — keeps Full Straight intact"
-                                     : "Head/meld Pon — keeps Full Straight intact";
+                                     ? "Yakuhai Pon - keeps Full Straight intact"
+                                     : "Head/meld Pon - keeps Full Straight intact";
                 } else if (!zero_non_ittsu_before) {
                     pon.recommended = false;
                     pon.reason = "Already has non-Ittsu meld";
+                } else if (min_han_blocks_pon) {
+                    pon.recommended = false;
+                    pon.reason = "Open Ittsu is 1 han (2-han min!)";
+                } else if (!non_yakuhai_timing_ok) {
+                    pon.recommended = false;
+                    pon.reason = "Too early for non-Yakuhai Pon on Full Straight";
                 } else {
                     pon.recommended = false;
                     pon.reason = "Would jeopardize Full Straight";
@@ -1250,7 +1281,8 @@ AdviceResult EvaluateGameState(const GameState& state,
             }
             if ((scoring_goal == ObjectiveMode::Mangan ||
                  scoring_goal == ObjectiveMode::Haneman ||
-                 scoring_goal == ObjectiveMode::FullStraight) &&
+                 (scoring_goal == ObjectiveMode::FullStraight &&
+                  requested_goal != ObjectiveMode::FullStraight)) &&
                 result.any_riichi_opponent && m.shanten_after >= 2) {
                 pon.recommended = false;
                 pon.reason = "Opponent Riichi — too slow to open";
@@ -1660,9 +1692,16 @@ AdviceResult EvaluateGameState(const GameState& state,
                     }
                 }
             } else if (scoring_goal == ObjectiveMode::FullStraight) {
-                should_betaori =
-                    (min_post_shanten >= 3 ||
-                     (min_post_ittsu_shanten >= 3 && state.wall_remaining <= 24));
+                if (requested_goal == ObjectiveMode::FullStraight) {
+                    // Explicitly farming Full Straight: push live straight paths instead of folding on general shanten!
+                    should_betaori =
+                        (min_post_ittsu_shanten >= 4 && state.wall_remaining <= 24) ||
+                        (min_post_ittsu_shanten >= 3 && state.wall_remaining <= 12);
+                } else {
+                    should_betaori =
+                        (min_post_shanten >= 3 ||
+                         (min_post_ittsu_shanten >= 3 && state.wall_remaining <= 24));
+                }
             } else {
                 // Mangan or Haneman
                 should_betaori =
@@ -2020,21 +2059,28 @@ AdviceResult EvaluateGameState(const GameState& state,
             result.call_options.push_back(std::move(nine_opt));
         }
 
-        if (!has_tsumo && !result.candidates.empty()) {
+        if ((!has_tsumo || result.is_warning) && !result.candidates.empty()) {
             const DiscardCandidate& best = result.candidates.front();
             result.recommended_hand_index = best.hand_index;
             result.cursor_delta = result.recommended_hand_index - state.hovered_hand_idx;
             result.cursor_on_best = (state.hovered_hand_idx == result.recommended_hand_index);
 
             const std::string tile_name = Tile34ToShortName(best.tile.tile34, best.tile.is_red5);
-            if (best.recommend_riichi) {
+            if (has_tsumo && result.is_warning) {
+                result.primary_action = best.recommend_riichi ? ActionKind::RiichiDiscard : ActionKind::Discard;
+                result.primary_title = best.recommend_riichi
+                                           ? ("SKIP TSUMO - DECLARE RIICHI + DISCARD " + tile_name)
+                                           : ("SKIP TSUMO - DISCARD " + tile_name);
+                result.primary_subtitle = result.primary_subtitle + " | Cut " + tile_name + ": " + best.reason;
+            } else if (best.recommend_riichi) {
                 result.primary_action = ActionKind::RiichiDiscard;
                 result.primary_title = "DECLARE RIICHI + DISCARD " + tile_name;
+                result.primary_subtitle = best.reason;
             } else {
                 result.primary_action = ActionKind::Discard;
                 result.primary_title = "DISCARD " + tile_name;
+                result.primary_subtitle = best.reason;
             }
-            result.primary_subtitle = best.reason;
             if (best.shanten.overall == 0) {
                 result.active_tenpai = best.tenpai;
             }

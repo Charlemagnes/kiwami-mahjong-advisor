@@ -1415,10 +1415,17 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
     const auto& human = state.Human();
     const ObjectiveMode goal = baseline.effective_goal;
 
+    const float min_usable_prob = (goal == ObjectiveMode::FullStraight) ? 1e-5f : 0.001f;
+
     // Guards: never override winning calls, warnings, locked riichi, or active Betaori folds.
-    if (baseline.primary_action == ActionKind::Tsumo ||
-        baseline.primary_action == ActionKind::Ron ||
-        baseline.is_warning) {
+    const bool is_non_goal_tsumo_skip =
+        (human.turn_mode == 0) &&
+        ((human.available_actions & ActionMask::kTsumo) != 0) &&
+        baseline.is_warning;
+    if (!is_non_goal_tsumo_skip &&
+        (baseline.primary_action == ActionKind::Tsumo ||
+         baseline.primary_action == ActionKind::Ron ||
+         baseline.is_warning)) {
         out_guard_blocked = true;
         return false;
     }
@@ -1474,7 +1481,7 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
         }
         out_best_prob = out_sp_usable ? max_goal_prob : 0.0f;
 
-        if (!out_sp_usable || n == 0 || out_best_prob < 0.001f) {
+        if (!out_sp_usable || n == 0 || out_best_prob < min_usable_prob) {
             return false;
         }
 
@@ -1501,15 +1508,20 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
             if (sp_idx >= 0) {
                 item.has_sp = true;
                 item.sp = res.candidates[sp_idx];
-                const double safety_pen = baseline.any_riichi_opponent
-                    ? 0.0015 * static_cast<double>(100 - item.cand.safety.score)
-                    : 0.0;
-                item.rank_score = static_cast<double>(item.sp.goal_prob) - safety_pen;
+                double safety_mult = 1.0;
+                if (baseline.any_riichi_opponent) {
+                    const double max_drop =
+                        (goal == ObjectiveMode::FullStraight && baseline.requested_goal == ObjectiveMode::FullStraight)
+                            ? 0.02
+                            : 0.15;
+                    safety_mult = 1.0 - max_drop * (static_cast<double>(100 - item.cand.safety.score) / 100.0);
+                }
+                item.rank_score = static_cast<double>(item.sp.goal_prob) * safety_mult;
                 item.cand.reason = "SP " + FormatPct(item.sp.goal_prob) + "% | " + item.cand.reason;
                 item.cand.utility_score = item.rank_score;
             } else {
-                item.rank_score = 0.0;
-                item.cand.utility_score = 0.0;
+                item.rank_score = -1e9;
+                item.cand.utility_score = -1e9;
             }
             if (human.IsDeclaringRiichi() && item.cand.shanten.overall > 0) {
                 item.rank_score = -1e9;
@@ -1560,10 +1572,14 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
         const std::string tile_name = Tile34ToShortName(best.tile.tile34, best.tile.is_red5);
         if (want_riichi) {
             out_advice.primary_action = ActionKind::RiichiDiscard;
-            out_advice.primary_title = "DECLARE RIICHI + DISCARD " + tile_name;
+            out_advice.primary_title = is_non_goal_tsumo_skip
+                ? ("SKIP TSUMO - DECLARE RIICHI + DISCARD " + tile_name)
+                : ("DECLARE RIICHI + DISCARD " + tile_name);
         } else {
             out_advice.primary_action = ActionKind::Discard;
-            out_advice.primary_title = "DISCARD " + tile_name;
+            out_advice.primary_title = is_non_goal_tsumo_skip
+                ? ("SKIP TSUMO - DISCARD " + tile_name)
+                : ("DISCARD " + tile_name);
         }
 
         const std::string base_reason = ExtractReasonBody(best.reason);
@@ -1582,6 +1598,10 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
             out_advice.primary_subtitle =
                 "SP " + gshort + " " + FormatPct(best_sp.goal_prob) +
                 "% (tenpai " + FormatPct(best_sp.tenpai_prob) + "%) | " + base_reason;
+        }
+        if (is_non_goal_tsumo_skip) {
+            out_advice.is_warning = true;
+            out_advice.primary_subtitle = "Skip non-goal Tsumo! | " + out_advice.primary_subtitle;
         }
 
         if (best.shanten.overall == 0) {
@@ -1650,6 +1670,9 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
         out_advice = baseline;
         int best_call_idx = -1;
         float best_p_call = 0.0f;
+        bool best_call_is_aligned_ittsu = false;
+        int best_call_shanten = 99;
+        bool best_call_is_yakuhai_pon = false;
 
         const int disc_t34 = state.last_discard.tile34;
         if (!IsValidTile34(disc_t34)) {
@@ -1657,12 +1680,33 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
             return false;
         }
 
+        const auto is_aligned_ittsu_chi = [disc_t34](const CallAdvice& opt) {
+            if (opt.action_mask != ActionMask::kChi ||
+                opt.consume_hand_tiles34.size() != 2 ||
+                !IsSuitTile(disc_t34)) {
+                return false;
+            }
+            const int lo = std::min({opt.consume_hand_tiles34[0], opt.consume_hand_tiles34[1], disc_t34});
+            const int r = lo % 9;
+            return r == 0 || r == 3 || r == 6;
+        };
+        const auto is_yakuhai_pon = [disc_t34, &state, &human](const CallAdvice& opt) {
+            if (opt.action_mask != ActionMask::kPon) {
+                return false;
+            }
+            return disc_t34 >= 31 ||
+                   disc_t34 == 27 + state.round_wind ||
+                   disc_t34 == 27 + human.seat_wind;
+        };
+        const int pass_shanten = (pass_res.usable != 0) ? static_cast<int>(pass_res.cur_shanten) : 4;
+
         for (size_t i = 0; i < out_advice.call_options.size(); ++i) {
             const auto& opt = out_advice.call_options[i];
             if (opt.action_mask != ActionMask::kChi && opt.action_mask != ActionMask::kPon) {
                 continue;
             }
-            if (baseline.any_riichi_opponent && opt.shanten_after >= 2) {
+            if (baseline.any_riichi_opponent && opt.shanten_after >= 2 &&
+                !(goal == ObjectiveMode::FullStraight && baseline.requested_goal == ObjectiveMode::FullStraight)) {
                 continue;
             }
             if (opt.consume_hand_tiles34.size() != 2) {
@@ -1742,6 +1786,16 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
 
             if (call_res.usable != 0) {
                 any_usable = true;
+                const bool call_is_aligned = is_aligned_ittsu_chi(opt);
+                const bool call_is_yakuhai = is_yakuhai_pon(opt);
+                if (goal == ObjectiveMode::FullStraight &&
+                    human.IsClosed() &&
+                    opt.action_mask == ActionMask::kPon &&
+                    !call_is_yakuhai &&
+                    call_res.cur_shanten >= 3 &&
+                    state.wall_remaining > 45) {
+                    continue;
+                }
                 const uint32_t cn = std::min<uint32_t>(call_res.count, 14);
                 float max_call_p = 0.0f;
                 for (uint32_t j = 0; j < cn; ++j) {
@@ -1750,17 +1804,41 @@ bool MortalEngine::EvaluateSpGoalLocked(const GameState& state,
                 if (best_call_idx < 0 || max_call_p > best_p_call) {
                     best_p_call = max_call_p;
                     best_call_idx = static_cast<int>(i);
+                    best_call_is_aligned_ittsu = call_is_aligned;
+                    best_call_shanten = static_cast<int>(call_res.cur_shanten);
+                    best_call_is_yakuhai_pon = call_is_yakuhai;
                 }
             }
         }
 
         out_sp_usable = any_usable;
         out_best_prob = any_usable ? std::max(p_pass, best_p_call) : 0.0f;
-        if (!any_usable || out_best_prob < 0.001f) {
+        if (!any_usable || out_best_prob < min_usable_prob) {
             return false;
         }
 
-        const bool take_call = (best_call_idx >= 0) && (best_p_call > p_pass * 1.15f) && (best_p_call >= 0.03f);
+        bool take_call = false;
+        if (best_call_idx >= 0) {
+            if (goal == ObjectiveMode::FullStraight) {
+                const bool shanten_improved = (best_call_shanten < pass_shanten);
+                if (best_call_is_aligned_ittsu && shanten_improved) {
+                    if (!human.IsClosed()) {
+                        // Already open: zero Menzen/Riichi cost, take any aligned Ittsu Chi that helps!
+                        take_call = (best_p_call > 0.0f && best_p_call >= p_pass);
+                    } else {
+                        take_call = (best_p_call > p_pass * 1.05f && best_p_call >= 0.002f);
+                    }
+                } else {
+                    const bool early_closed_ok =
+                        !human.IsClosed() || best_call_is_yakuhai_pon ||
+                        best_call_shanten <= 2 || state.wall_remaining <= 45;
+                    take_call = early_closed_ok && shanten_improved &&
+                                (best_p_call > p_pass * 1.15f) && (best_p_call >= 0.01f);
+                }
+            } else {
+                take_call = (best_p_call > p_pass * 1.15f) && (best_p_call >= 0.03f);
+            }
+        }
         ClearRecommended(out_advice.call_options);
         if (take_call) {
             auto& chosen = out_advice.call_options[static_cast<size_t>(best_call_idx)];

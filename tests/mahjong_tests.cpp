@@ -1501,6 +1501,48 @@ void TestPostKakanAndRyanshibariGoalNote() {
     }
 }
 
+void TestFullStraightStrategyImprovements() {
+    // 1. Repro South 2 H1 L7652: non-goal Tsumo under FullStraight recommends cutting 7m for Ittsu tenpai.
+    {
+        auto st = MakeBaseGameState("1233357789m567p6m");
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = mj::ActionMask::kTsumo | mj::ActionMask::kRiichi;
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::FullStraight, NoGoals());
+        CHECK(adv.valid);
+        CHECK(adv.is_warning);
+        CHECK(adv.recommended_hand_index >= 0);
+        EXPECT_EQ(st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34, 6);
+        CHECK(adv.primary_title.find("SKIP TSUMO") != std::string::npos);
+        CHECK(adv.primary_title.find("7m") != std::string::npos);
+        CHECK(adv.active_tenpai.has_ittsu_wait);
+    }
+
+    // 2. Repro East 1 H0 L6172: explicit FullStraight does not prematurely fold vs Riichi on live straight hand.
+    {
+        auto st = MakeBaseGameState("79m309s20679p1143z");
+        st.wall_remaining = 46;
+        st.players[1].riichi_state = 3;
+        st.players[1].discards = {MakeTile(15)}; // 7p genbutsu
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::FullStraight, NoGoals());
+        CHECK(adv.valid);
+        CHECK(adv.primary_subtitle.find("Fold vs Riichi") == std::string::npos);
+        CHECK(adv.recommended_hand_index >= 0);
+        CHECK(st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34 != 15);
+    }
+
+    // 3. Repro East 2 H1 L6278: explicit FullStraight passes early non-Yakuhai 2s Pon.
+    {
+        auto st = MakeBaseGameState("9m12256s345668p1z");
+        st.wall_remaining = 64;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kPon | mj::ActionMask::kPass;
+        st.last_discard = MakeTile(19); // 2s
+        const auto adv = mj::EvaluateGameState(st, mj::ObjectiveMode::FullStraight, NoGoals());
+        CHECK(adv.valid);
+        EXPECT_EQ(adv.primary_action, mj::ActionKind::Pass);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1520,6 +1562,7 @@ int main() {
     TestEfficiencyToitoiPonAndRiichi();
     TestNonCursorFingerprintNormalization();
     TestPostKakanAndRyanshibariGoalNote();
+    TestFullStraightStrategyImprovements();
 
     std::cout << "Ran " << g_checks_run << " checks, "
               << (g_checks_run - g_checks_failed) << " passed, "

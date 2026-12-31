@@ -1592,6 +1592,135 @@ void TestSpGoalSolver(const std::string& runtime_dir) {
         CHECK(ms < 100.0);
     }
 
+    {
+        // 5.4 Bug #1 repro (South 2 H0 L7496): Tenpai vs opponent Riichi
+        // Open CHI 4s-5s-6s, concealed 1266789s6666p (11 + 3 = 14), Wall = 4
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 4);
+        st.dora_indicators.push_back(alloc.Alloc(9)); // 1p
+        mj::Meld chi;
+        chi.type = mj::MeldType::Chi;
+        chi.is_open = true;
+        chi.base_tile34 = 21; // 4s
+        chi.tiles = {alloc.Alloc(21), alloc.Alloc(22), alloc.Alloc(23)}; // 4s-5s-6s
+        st.Human().melds.push_back(std::move(chi));
+        st.Human().hand = alloc.AllocNotation("1266789s6666p");
+        st.players[1].riichi_state = 3;
+        st.players[1].discards.push_back(alloc.Alloc(26)); // 9s genbutsu
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_TenpaiVsRiichi", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.recommended_hand_index >= 0);
+        if (adv.recommended_hand_index >= 0) {
+            const int disc = st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34;
+            CHECK(disc == 14); // 6p
+            CHECK(disc != 26); // not 9s genbutsu
+        }
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 5.5 Bug #1 repro (East 3 H4 L6718): 2-shanten vs opponent Riichi
+        // Open CHI 7p-8p-9p, concealed 123m123069s44z (11 + 3 = 14), Wall = 49
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 49);
+        st.dora_indicators.push_back(alloc.Alloc(0)); // 1m
+        mj::Meld chi;
+        chi.type = mj::MeldType::Chi;
+        chi.is_open = true;
+        chi.base_tile34 = 15; // 7p
+        chi.tiles = {alloc.Alloc(15), alloc.Alloc(16), alloc.Alloc(17)}; // 7p-8p-9p
+        st.Human().melds.push_back(std::move(chi));
+        st.Human().hand = alloc.AllocNotation("123m123069s44z");
+        st.players[1].riichi_state = 3;
+        st.players[1].discards.push_back(alloc.Alloc(30)); // N genbutsu
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_2ShantenVsRiichi", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.recommended_hand_index >= 0);
+        if (adv.recommended_hand_index >= 0) {
+            const int disc = st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34;
+            CHECK(disc != 30); // not N genbutsu
+            CHECK(!(disc >= 18 && disc <= 26)); // not any Souzu tile
+        }
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 5.6 Bug #2 repro (East 2 H3 L6601): Open aligned Chi 7m-8m-9m at Wall=30
+        // Open PON 2p, concealed 1266689m778s (10 + 3 = 13), Kamicha discards 7m
+        TileAllocator alloc;
+        auto st = MakeBaseState(0, 0, 30);
+        st.dora_indicators.push_back(alloc.Alloc(18)); // 1s
+        mj::Meld pon;
+        pon.type = mj::MeldType::Pon;
+        pon.is_open = true;
+        pon.base_tile34 = 10; // 2p
+        pon.tiles = {alloc.Alloc(10), alloc.Alloc(10), alloc.Alloc(10)}; // 2p
+        st.Human().melds.push_back(std::move(pon));
+        st.Human().hand = alloc.AllocNotation("1266689m778s");
+        const auto m7 = alloc.Alloc(6); // 7m
+        st.players[3].discards.push_back(m7);
+        st.last_discard = m7;
+        st.Human().turn_mode = 1;
+        st.Human().available_actions = mj::ActionMask::kChi | mj::ActionMask::kPass;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_OpenAlignedChiWall30", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.primary_action == mj::ActionKind::Chi);
+        CHECK(ms < 100.0);
+    }
+
+    {
+        // 5.7 Bug #5 repro (South 2 H1 L7652): Non-goal Tsumo discard highlight
+        // Closed hand 1233357789m567p6m (14), Wall = 7
+        TileAllocator alloc;
+        auto st = MakeBaseState(1, 0, 7);
+        st.dora_indicators.push_back(alloc.Alloc(18)); // 1s
+        st.Human().hand = alloc.AllocNotation("1233357789m567p6m");
+        st.Human().turn_mode = 0;
+        st.Human().available_actions = mj::ActionMask::kTsumo | mj::ActionMask::kRiichi;
+
+        mj::AdviceResult adv;
+        double ms = 0.0;
+        std::string note;
+        bool used_sp = false;
+        const bool ok = run_sp("FullStraight_NonGoalTsumoSkip", engine, empty_upd, st,
+                               mj::ObjectiveMode::FullStraight, win_fast_comp,
+                               false, true, adv, ms, note, used_sp);
+        CHECK(ok);
+        CHECK(used_sp);
+        CHECK(adv.is_warning == true);
+        CHECK(adv.recommended_hand_index >= 0);
+        if (adv.recommended_hand_index >= 0) {
+            CHECK(st.Human().hand[static_cast<size_t>(adv.recommended_hand_index)].tile34 == 6); // 7m
+        }
+        CHECK(adv.primary_title.find("SKIP TSUMO") != std::string::npos);
+        CHECK(adv.primary_title.find("7m") != std::string::npos);
+        CHECK(ms < 100.0);
+    }
+
     // 7. Safety & Win-Prompt Guards (evaluated on SP engine)
     {
         TileAllocator alloc;
