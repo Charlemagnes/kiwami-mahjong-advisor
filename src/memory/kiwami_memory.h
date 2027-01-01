@@ -8,9 +8,10 @@
 namespace mem {
 
 constexpr uint32_t kExpectedTimeDateStamp = 0x5C8A75EC;
+constexpr uint32_t kYakuza0ExpectedTimeDateStamp = 0x5C8925B4;
 
 inline bool IsKnownTimeDateStamp(uint32_t ts) {
-    return ts == 0x5C8A75EC || ts == 0x5C8A75E9;
+    return ts == 0x5C8A75EC || ts == 0x5C8A75E9 || ts == kYakuza0ExpectedTimeDateStamp;
 }
 
 // Verified RVAs relative to lexus_minigame_release_retail.dll
@@ -35,6 +36,73 @@ namespace rva {
     constexpr uintptr_t kMahjongAction    = 0x2280E8; // void*, non-null iff in Mahjong
     constexpr uintptr_t kWallDrawIndex    = 0x2282C8; // int32_t wall draw counter (hover moved to PlayerCtrl + 0xB4)
 } // namespace rva
+
+struct MinigameRvas {
+    uintptr_t rules_flags;
+    uintptr_t match_phase;
+    uintptr_t round_index;
+    uintptr_t honba;
+    uintptr_t current_turn_seat;
+    uintptr_t last_discard_id;
+    uintptr_t dora_array;
+    uintptr_t dora_count;
+    uintptr_t dealer_seat;
+    uintptr_t scores_table;
+    uintptr_t player_ctrls;
+    uintptr_t riichi_sticks;
+    uintptr_t wall_remaining;
+    uintptr_t pai_array;
+    uintptr_t table_state;
+    uintptr_t min_han;
+    uintptr_t player_status;
+    uintptr_t mahjong_action;
+    uintptr_t wall_draw_index;
+};
+
+constexpr MinigameRvas kKiwamiRvas = {
+    rva::kRulesFlags,
+    rva::kMatchPhase,
+    rva::kRoundIndex,
+    rva::kHonba,
+    rva::kCurrentTurnSeat,
+    rva::kLastDiscardId,
+    rva::kDoraArray,
+    rva::kDoraCount,
+    rva::kDealerSeat,
+    rva::kScoresTable,
+    rva::kPlayerCtrls,
+    rva::kRiichiSticks,
+    rva::kWallRemaining,
+    rva::kPaiArray,
+    rva::kTableState,
+    rva::kMinHan,
+    rva::kPlayerStatus,
+    rva::kMahjongAction,
+    rva::kWallDrawIndex,
+};
+
+// Disassembly-verified RVAs relative to cima_minigame_release_retail.dll (Yakuza 0)
+constexpr MinigameRvas kYakuza0Rvas = {
+    0x1F9070, // rules_flags
+    0x21C57C, // match_phase
+    0x21C5A0, // round_index
+    0x21C5A4, // honba
+    0x21C5A8, // current_turn_seat
+    0x21C5B4, // last_discard_id
+    0x21C5BC, // dora_array
+    0x21C5F4, // dora_count
+    0x21C63C, // dealer_seat
+    0x21C73C, // scores_table
+    0x21C7E0, // player_ctrls
+    0x21C850, // riichi_sticks
+    0x21C978, // wall_remaining
+    0x21C920, // pai_array
+    0x21C928, // table_state
+    0x21C980, // min_han
+    0x21C930, // player_status
+    0x21CDB8, // mahjong_action
+    0x21D038, // wall_draw_index
+};
 
 struct RawMemoryDebug {
     uintptr_t dll_base = 0;

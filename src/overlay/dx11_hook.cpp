@@ -661,8 +661,10 @@ bool InitHook(HMODULE self_module) {
 
     LogInfo("Starting DX11 hook discovery (timeout: 60s)");
 
-    const bool in_kiwami = (GetModuleHandleA("YakuzaKiwami.exe") != nullptr);
-    if (in_kiwami) {
+    const bool in_target_game =
+        (GetModuleHandleA("YakuzaKiwami.exe") != nullptr) ||
+        (GetModuleHandleA("Yakuza0.exe") != nullptr);
+    if (in_target_game) {
         // Allow dinput8.dll to finish loading sibling .asi plugins (e.g., KiwamiPoolTrajectory.asi).
         for (int waited_ms = 0; waited_ms < 600 && !g_stop_requested.load(); waited_ms += 50) {
             Sleep(50);
@@ -691,7 +693,7 @@ bool InitHook(HMODULE self_module) {
     }
 
     bool has_pool_asi = (GetModuleHandleA("KiwamiPoolTrajectory.asi") != nullptr);
-    if (in_kiwami || has_pool_asi) {
+    if (in_target_game || has_pool_asi) {
         uint8_t prev_p[16]{};
         uint8_t prev_r[16]{};
         SafeReadPrologue(g_present_target, prev_p);

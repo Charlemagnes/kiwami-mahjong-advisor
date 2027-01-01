@@ -13,7 +13,33 @@
 namespace mem {
 namespace {
 
-constexpr const char* kMinigameDllName = "lexus_minigame_release_retail.dll";
+constexpr const char* kKiwamiDllName = "lexus_minigame_release_retail.dll";
+constexpr const char* kYakuza0DllName = "cima_minigame_release_retail.dll";
+
+struct DetectedModule {
+    HMODULE handle = nullptr;
+    const char* name = nullptr;
+    const MinigameRvas* rvas = nullptr;
+    uint32_t expected_ts = 0;
+    bool is_yakuza0 = false;
+};
+
+bool IsExpectedTimestampForModule(const DetectedModule& mod, uint32_t ts) {
+    if (mod.is_yakuza0) {
+        return ts == kYakuza0ExpectedTimeDateStamp;
+    }
+    return ts == 0x5C8A75EC || ts == 0x5C8A75E9;
+}
+
+DetectedModule DetectMinigameModule() {
+    if (HMODULE h = GetModuleHandleA(kKiwamiDllName)) {
+        return { h, kKiwamiDllName, &kKiwamiRvas, kExpectedTimeDateStamp, false };
+    }
+    if (HMODULE h = GetModuleHandleA(kYakuza0DllName)) {
+        return { h, kYakuza0DllName, &kYakuza0Rvas, kYakuza0ExpectedTimeDateStamp, true };
+    }
+    return {};
+}
 
 #pragma pack(push, 1)
 struct RawTile {
@@ -241,45 +267,60 @@ void ParseMelds(const RawPlayerTiles& pt,
 
 uintptr_t g_last_logged_base = 0;
 
-} // namespace
-
-bool IsMinigameDllLoaded() {
-    return GetModuleHandleA(kMinigameDllName) != nullptr;
-}
-
-bool GetMinigameDllInfo(uintptr_t& out_base, uint32_t& out_timestamp) {
+bool QueryMinigameModule(DetectedModule& out_mod,
+                         uintptr_t& out_base,
+                         uint32_t& out_timestamp,
+                         bool& out_ts_matches) {
+    out_mod = {};
     out_base = 0;
     out_timestamp = 0;
+    out_ts_matches = false;
 
-    HMODULE hmod = GetModuleHandleA(kMinigameDllName);
-    if (!hmod) {
+    const DetectedModule mod = DetectMinigameModule();
+    if (!mod.handle || !mod.rvas) {
         return false;
     }
 
-    const uintptr_t base = reinterpret_cast<uintptr_t>(hmod);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mod.handle);
     uint32_t ts = 0;
     if (!ReadPeTimestamp(base, ts)) {
         return false;
     }
 
+    const bool ts_matches = IsExpectedTimestampForModule(mod, ts);
+    out_mod = mod;
     out_base = base;
     out_timestamp = ts;
+    out_ts_matches = ts_matches;
 
     if (base != g_last_logged_base) {
         g_last_logged_base = base;
         LogInfo("Detected %s at base=0x%llX, TimeDateStamp=0x%08X",
-                kMinigameDllName,
+                mod.name,
                 static_cast<unsigned long long>(base),
                 ts);
-        if (!IsKnownTimeDateStamp(ts)) {
-            LogWarn("%s unknown TimeDateStamp: got 0x%08X, expected 0x%08X (or known alternate). Offsets may not match!",
-                    kMinigameDllName,
+        if (!ts_matches) {
+            LogWarn("%s unknown TimeDateStamp: got 0x%08X, expected 0x%08X%s. Offsets may not match!",
+                    mod.name,
                     ts,
-                    kExpectedTimeDateStamp);
+                    mod.expected_ts,
+                    mod.is_yakuza0 ? "" : " (or known alternate)");
         }
     }
 
     return true;
+}
+
+} // namespace
+
+bool IsMinigameDllLoaded() {
+    return DetectMinigameModule().handle != nullptr;
+}
+
+bool GetMinigameDllInfo(uintptr_t& out_base, uint32_t& out_timestamp) {
+    DetectedModule mod{};
+    bool ts_matches = false;
+    return QueryMinigameModule(mod, out_base, out_timestamp, ts_matches);
 }
 
 bool ReadGameState(mj::GameState& out_state, RawMemoryDebug& out_debug) {
@@ -287,41 +328,44 @@ bool ReadGameState(mj::GameState& out_state, RawMemoryDebug& out_debug) {
     out_debug = RawMemoryDebug{};
     std::fill_n(out_debug.human_hand_raw_ids, 14, -1);
 
+    DetectedModule mod{};
     uintptr_t base = 0;
     uint32_t ts = 0;
-    if (!GetMinigameDllInfo(base, ts)) {
-        out_debug.status_message = "lexus_minigame_release_retail.dll not loaded";
+    bool ts_matches = false;
+    if (!QueryMinigameModule(mod, base, ts, ts_matches)) {
+        out_debug.status_message = "Minigame DLL (lexus/cima) not loaded";
         return false;
     }
 
+    const MinigameRvas* rvas = mod.rvas;
     out_debug.dll_base = base;
     out_debug.pe_timestamp = ts;
-    out_debug.timestamp_matches = IsKnownTimeDateStamp(ts);
+    out_debug.timestamp_matches = ts_matches;
 
     // Populate header pointers and scalar globals even when outside a Mahjong match (for F10 inspector).
-    SafeRead(base + rva::kMahjongAction, out_debug.mahjong_action_ptr);
-    SafeRead(base + rva::kPaiArray, out_debug.pai_array_ptr);
-    SafeRead(base + rva::kTableState, out_debug.table_state_ptr);
-    SafeRead(base + rva::kRulesFlags, out_debug.rules_flags);
-    SafeRead(base + rva::kMatchPhase, out_debug.match_phase);
-    SafeRead(base + rva::kRoundIndex, out_debug.round_index);
-    SafeRead(base + rva::kHonba, out_debug.honba);
-    SafeRead(base + rva::kCurrentTurnSeat, out_debug.current_turn_seat);
-    SafeRead(base + rva::kLastDiscardId, out_debug.last_discard_id);
-    SafeRead(base + rva::kDoraCount, out_debug.dora_count);
-    SafeReadBytes(base + rva::kDoraArray, out_debug.dora_raw_ids, sizeof(out_debug.dora_raw_ids));
-    SafeRead(base + rva::kDealerSeat, out_debug.dealer_seat);
-    SafeRead(base + rva::kRiichiSticks, out_debug.riichi_sticks);
-    SafeRead(base + rva::kWallRemaining, out_debug.wall_remaining);
-    SafeRead(base + rva::kMinHan, out_debug.min_han);
-    SafeReadBytes(base + rva::kPlayerCtrls, out_debug.player_ctrl_ptrs, sizeof(out_debug.player_ctrl_ptrs));
+    SafeRead(base + rvas->mahjong_action, out_debug.mahjong_action_ptr);
+    SafeRead(base + rvas->pai_array, out_debug.pai_array_ptr);
+    SafeRead(base + rvas->table_state, out_debug.table_state_ptr);
+    SafeRead(base + rvas->rules_flags, out_debug.rules_flags);
+    SafeRead(base + rvas->match_phase, out_debug.match_phase);
+    SafeRead(base + rvas->round_index, out_debug.round_index);
+    SafeRead(base + rvas->honba, out_debug.honba);
+    SafeRead(base + rvas->current_turn_seat, out_debug.current_turn_seat);
+    SafeRead(base + rvas->last_discard_id, out_debug.last_discard_id);
+    SafeRead(base + rvas->dora_count, out_debug.dora_count);
+    SafeReadBytes(base + rvas->dora_array, out_debug.dora_raw_ids, sizeof(out_debug.dora_raw_ids));
+    SafeRead(base + rvas->dealer_seat, out_debug.dealer_seat);
+    SafeRead(base + rvas->riichi_sticks, out_debug.riichi_sticks);
+    SafeRead(base + rvas->wall_remaining, out_debug.wall_remaining);
+    SafeRead(base + rvas->min_han, out_debug.min_han);
+    SafeReadBytes(base + rvas->player_ctrls, out_debug.player_ctrl_ptrs, sizeof(out_debug.player_ctrl_ptrs));
 
     for (int s = 0; s < 4; ++s) {
-        SafeRead(base + rva::kScoresTable + static_cast<uintptr_t>(s) * 8, out_debug.scores_table[s]);
+        SafeRead(base + rvas->scores_table + static_cast<uintptr_t>(s) * 8, out_debug.scores_table[s]);
     }
 
     RawPlayerStatus raw_status[4]{};
-    const bool status_ok = SafeReadBytes(base + rva::kPlayerStatus, raw_status, sizeof(raw_status));
+    const bool status_ok = SafeReadBytes(base + rvas->player_status, raw_status, sizeof(raw_status));
     if (status_ok) {
         for (int s = 0; s < 4; ++s) {
             out_debug.riichi_state[s] = raw_status[s].riichi_state;
